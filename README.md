@@ -16,7 +16,13 @@ Designed to compose cleanly with standalone OpenType parsers and shapers such as
 Add `woff` to your Blood package (targets Blood `v0.0.19`):
 
 ```sh
-blood pkg add github:adonm/blood-woff@v0.1.0
+blood pkg add --name woff github:adonm/blood-woff@v0.1.0
+```
+
+Or add the dependency directly in `package.blood`:
+
+```blood
+deps: [Dep { name: "woff", source: .Git { url: "https://github.com/adonm/blood-woff.git", tag: "v0.1.0" } }]
 ```
 
 ## Usage
