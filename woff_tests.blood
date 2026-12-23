@@ -1,0 +1,2267 @@
+namespace woff
+
+// ── Synthetic TrueType / OpenType Builder Helpers (Zero External Font Deps) ──
+
+priv const TAG_OS2: u32 = 0x4F532F32u32
+priv const TAG_CMAP: u32 = 0x636D6170u32
+priv const TAG_KERN: u32 = 0x6B65726Eu32
+priv const TAG_GPOS: u32 = 0x47504F53u32
+priv const TAG_GSUB: u32 = 0x47535542u32
+priv const TAG_CFF: u32 = 0x43464620u32
+priv const TAG_TTCF: u32 = 0x74746366u32
+priv const TAG_SCRIPT_DFLT: u32 = 0x44464C54u32
+priv const TAG_SCRIPT_LATN: u32 = 0x6C61746Eu32
+priv const TAG_FEAT_KERN: u32 = 0x6B65726Eu32
+priv const TAG_FEAT_LIGA: u32 = 0x6C696761u32
+
+priv fn pad4(mut b: std.bytes.Bytes) {
+    while (b.len() & 3) != 0 {
+        b.push_byte(0u8)
+    }
+}
+
+priv struct SynthTable {
+    tag: u32
+    data: Vec<u8>
+}
+
+priv fn pack_sfnt_with_flavor(flavor: u32, mut tables: Vec<SynthTable>) -> Vec<u8> {
+    tables.sort_by { a, b =>
+        if a.tag < b.tag { .Less } else if a.tag > b.tag { .Greater } else { .Equal }
+    }
+    let n = tables.len()
+    let header_len = 12 + n * 16
+
+    let max_pow2: u64 = 1
+    let entry_selector: u16 = 0u16
+    while max_pow2 * 2 <= n {
+        max_pow2 *= 2
+        entry_selector += 1u16
+    }
+    let search_range = (max_pow2 * 16).to_u16()
+    let range_shift = (n * 16 - max_pow2 * 16).to_u16()
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(flavor)
+    out.push_u16_be(n.to_u16())
+    out.push_u16_be(search_range)
+    out.push_u16_be(entry_selector)
+    out.push_u16_be(range_shift)
+
+    let cur_off = header_len
+    let offsets: Vec<u32> = Vec.with_capacity(n)
+    for t in tables {
+        offsets.push(cur_off.to_u32())
+        cur_off += (t.data.len() + 3) & ~3
+    }
+
+    for i in 0..n {
+        out.push_u32_be(tables[i].tag)
+        out.push_u32_be(sfnt_checksum(tables[i].data))
+        out.push_u32_be(offsets[i])
+        out.push_u32_be(tables[i].data.len().to_u32())
+    }
+    for t in tables {
+        out.push_bytes(t.data)
+        pad4(mut out)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_head_table(upem: u16, loc_fmt: i16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(54)
+    b.push_u32_be(0x00010000u32)
+    b.push_u32_be(0x00010000u32)
+    b.push_u32_be(0u32)
+    b.push_u32_be(0x5F0F3CF5u32)
+    b.push_u16_be(0u16)
+    b.push_u16_be(upem)
+    b.push_u64_be(0)
+    b.push_u64_be(0)
+    b.push_u16_be(0u16)
+    b.push_u16_be((-200i16).to_u16())
+    b.push_u16_be(800u16)
+    b.push_u16_be(800u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(8u16)
+    b.push_u16_be(2u16)
+    b.push_u16_be(loc_fmt.to_u16())
+    b.push_u16_be(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_maxp_table(num_glyphs: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(6)
+    b.push_u32_be(0x00005000u32)
+    b.push_u16_be(num_glyphs)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_hhea_table(asc: i16, desc: i16, gap: i16, num_h_metrics: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(36)
+    b.push_u32_be(0x00010000u32)
+    b.push_u16_be(asc.to_u16())
+    b.push_u16_be(desc.to_u16())
+    b.push_u16_be(gap.to_u16())
+    b.push_u16_be(800u16)
+    for _ in 0..11 {
+        b.push_u16_be(0u16)
+    }
+    b.push_u16_be(num_h_metrics)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_os2_table(typo_asc: i16, typo_desc: i16, typo_gap: i16, cap_h: i16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96)
+    b.push_u16_be(2u16)
+    for _ in 0..30 {
+        b.push_u16_be(0u16)
+    }
+    b.push_u16_be(0x0080u16)
+    b.push_u16_be(0x0020u16)
+    b.push_u16_be(0x007Eu16)
+    b.push_u16_be(typo_asc.to_u16())
+    b.push_u16_be(typo_desc.to_u16())
+    b.push_u16_be(typo_gap.to_u16())
+    b.push_u16_be(typo_asc.to_u16())
+    b.push_u16_be((-typo_desc).to_u16())
+    b.push_u32_be(0u32)
+    b.push_u32_be(0u32)
+    b.push_u16_be(500u16)
+    b.push_u16_be(cap_h.to_u16())
+    b.push_u16_be(0u16)
+    b.push_u16_be(0x0020u16)
+    b.push_u16_be(2u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_simple_rect_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(1u16)
+    b.push_u16_be(x0.to_u16())
+    b.push_u16_be(y0.to_u16())
+    b.push_u16_be(x1.to_u16())
+    b.push_u16_be(y1.to_u16())
+    b.push_u16_be(3u16)
+    b.push_u16_be(0u16)
+    b.push_byte(0x01u8)
+    b.push_byte(0x01u8)
+    b.push_byte(0x01u8)
+    b.push_byte(0x01u8)
+    b.push_u16_be(x0.to_u16())
+    b.push_u16_be(0u16)
+    b.push_u16_be((x1 - x0).to_u16())
+    b.push_u16_be(0u16)
+    b.push_u16_be(y0.to_u16())
+    b.push_u16_be((y1 - y0).to_u16())
+    b.push_u16_be(0u16)
+    b.push_u16_be((y0 - y1).to_u16())
+    pad4(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_curved_diamond_glyph() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(1u16)
+    b.push_u16_be(50u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(650u16)
+    b.push_u16_be(700u16)
+    b.push_u16_be(3u16)
+    b.push_u16_be(0u16)
+    b.push_byte(0x08u8)
+    b.push_byte(3u8)
+    b.push_u16_be(50u16)
+    b.push_u16_be(300u16)
+    b.push_u16_be(300u16)
+    b.push_u16_be((-300i16).to_u16())
+    b.push_u16_be(350u16)
+    b.push_u16_be(350u16)
+    b.push_u16_be((-350i16).to_u16())
+    b.push_u16_be((-350i16).to_u16())
+    pad4(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_composite_glyph(base_gid: u16, accent_gid: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be((-1i16).to_u16())
+    b.push_u16_be(50u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(650u16)
+    b.push_u16_be(850u16)
+    b.push_u16_be(0x0023u16)
+    b.push_u16_be(base_gid)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0x000Bu16)
+    b.push_u16_be(accent_gid)
+    b.push_u16_be(150u16)
+    b.push_u16_be(720u16)
+    b.push_u16_be(8192u16)
+    pad4(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_synthetic_ttf(upem: u16, use_long_loca: bool) -> Vec<u8> {
+    let num_glyphs: u16 = 7u16
+    let num_h_metrics: u16 = 6u16
+
+    let hmtx = std.bytes.Bytes.new()
+    let advs: [u16; 6] = [500u16, 700u16, 680u16, 400u16, 300u16, 620u16]
+    for a in advs {
+        hmtx.push_u16_be(a)
+        hmtx.push_u16_be(50u16)
+    }
+    hmtx.push_u16_be(40u16)
+
+    let g0: Vec<u8> = []
+    let g1 = build_simple_rect_glyph(100, 0, 600, 700)
+    let g2 = build_curved_diamond_glyph()
+    let g3 = build_simple_rect_glyph(80, 0, 360, 700)
+    let g4 = build_simple_rect_glyph(80, 0, 220, 500)
+    let g5 = build_simple_rect_glyph(80, 0, 540, 700)
+    let g6 = build_composite_glyph(1u16, 4u16)
+    let glyphs: Vec<Vec<u8>> = [g0, g1, g2, g3, g4, g5, g6]
+
+    let glyf = std.bytes.Bytes.new()
+    let loca = std.bytes.Bytes.new()
+    for g in glyphs {
+        let off = glyf.len().to_u32()
+        if use_long_loca {
+            loca.push_u32_be(off)
+        } else {
+            loca.push_u16_be((off / 2u32).to_u16())
+        }
+        glyf.push_bytes(g)
+    }
+    let end_off = glyf.len().to_u32()
+    if use_long_loca {
+        loca.push_u32_be(end_off)
+    } else {
+        loca.push_u16_be((end_off / 2u32).to_u16())
+    }
+
+    let seg_count: u16 = 6u16
+    let sub4 = std.bytes.Bytes.new()
+    let sub4_len: u16 = (16 + seg_count.to_u64() * 8 + 2).to_u16()
+    sub4.push_u16_be(4u16)
+    sub4.push_u16_be(sub4_len)
+    sub4.push_u16_be(0u16)
+    sub4.push_u16_be(seg_count * 2u16)
+    sub4.push_u16_be(8u16)
+    sub4.push_u16_be(2u16)
+    sub4.push_u16_be(4u16)
+    let ends: [u16; 6] = [0x0041u16, 0x0056u16, 0x0066u16, 0x0069u16, 0x00E9u16, 0xFFFFu16]
+    for e in ends { sub4.push_u16_be(e) }
+    sub4.push_u16_be(0u16)
+    for s in ends { sub4.push_u16_be(s) }
+    let deltas: [i16; 6] = [-64, 0, -99, -101, -227, 1]
+    for d in deltas { sub4.push_u16_be(d.to_u16()) }
+    let iros: [u16; 6] = [0u16, 10u16, 0u16, 0u16, 0u16, 0u16]
+    for ro in iros { sub4.push_u16_be(ro) }
+    sub4.push_u16_be(2u16)
+
+    let cmap = std.bytes.Bytes.new()
+    cmap.push_u16_be(0u16)
+    cmap.push_u16_be(1u16)
+    cmap.push_u16_be(3u16)
+    cmap.push_u16_be(1u16)
+    cmap.push_u32_be(12u32)
+    cmap.push_bytes(sub4)
+
+    let kern = std.bytes.Bytes.new()
+    kern.push_u16_be(0u16)
+    kern.push_u16_be(1u16)
+    kern.push_u16_be(0u16)
+    kern.push_u16_be(20u16)
+    kern.push_u16_be(0x0001u16)
+    kern.push_u16_be(1u16)
+    kern.push_u16_be(6u16)
+    kern.push_u16_be(0u16)
+    kern.push_u16_be(0u16)
+    kern.push_u16_be(1u16)
+    kern.push_u16_be(2u16)
+    kern.push_u16_be((-120i16).to_u16())
+
+    let gsub = std.bytes.Bytes.new()
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u16_be(10u16)
+    gsub.push_u16_be(30u16)
+    gsub.push_u16_be(48u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u32_be(TAG_SCRIPT_LATN)
+    gsub.push_u16_be(8u16)
+    gsub.push_u16_be(4u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u16_be(0xFFFFu16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u32_be(TAG_FEAT_LIGA)
+    gsub.push_u16_be(8u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u32_be(0u32)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(4u16)
+    gsub.push_u16_be(4u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(8u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(8u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(14u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(3u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(4u16)
+    gsub.push_u16_be(5u16)
+    gsub.push_u16_be(2u16)
+    gsub.push_u16_be(4u16)
+
+    let tables: Vec<SynthTable> = [
+        SynthTable { tag: TAG_HEAD, data: build_head_table(upem, if use_long_loca { 1 } else { 0 }) }
+        SynthTable { tag: TAG_HHEA, data: build_hhea_table(800, -200, 100, num_h_metrics) }
+        SynthTable { tag: TAG_MAXP, data: build_maxp_table(num_glyphs) }
+        SynthTable { tag: TAG_OS2, data: build_os2_table(820, -180, 50, 720) }
+        SynthTable { tag: TAG_HMTX, data: std.bytes.Bytes.into_vec(move hmtx) }
+        SynthTable { tag: TAG_CMAP, data: std.bytes.Bytes.into_vec(move cmap) }
+        SynthTable { tag: TAG_LOCA, data: std.bytes.Bytes.into_vec(move loca) }
+        SynthTable { tag: TAG_GLYF, data: std.bytes.Bytes.into_vec(move glyf) }
+        SynthTable { tag: TAG_KERN, data: std.bytes.Bytes.into_vec(move kern) }
+        SynthTable { tag: TAG_GSUB, data: std.bytes.Bytes.into_vec(move gsub) }
+    ]
+    pack_sfnt_with_flavor(TAG_SFNT_TRUETYPE, mut tables)
+}
+
+priv fn build_synthetic_cmap12_gpos_ttf() -> Vec<u8> {
+    let hmtx = std.bytes.Bytes.new()
+    let advs: [u16; 5] = [500u16, 700u16, 680u16, 620u16, 900u16]
+    for a in advs {
+        hmtx.push_u16_be(a)
+        hmtx.push_u16_be(20u16)
+    }
+
+    let g0: Vec<u8> = []
+    let g1 = build_simple_rect_glyph(100, 0, 600, 700)
+    let g2 = build_simple_rect_glyph(100, 0, 580, 700)
+    let g3 = build_simple_rect_glyph(80, 0, 540, 700)
+    let g4 = build_curved_diamond_glyph()
+    let glyphs: Vec<Vec<u8>> = [g0, g1, g2, g3, g4]
+    let glyf = std.bytes.Bytes.new()
+    let loca = std.bytes.Bytes.new()
+    for g in glyphs {
+        loca.push_u32_be(glyf.len().to_u32())
+        glyf.push_bytes(g)
+    }
+    loca.push_u32_be(glyf.len().to_u32())
+
+    let sub12 = std.bytes.Bytes.new()
+    sub12.push_u16_be(12u16)
+    sub12.push_u16_be(0u16)
+    sub12.push_u32_be(16u32 + 4u32 * 12u32)
+    sub12.push_u32_be(0u32)
+    sub12.push_u32_be(4u32)
+    sub12.push_u32_be(0x0041u32)
+    sub12.push_u32_be(0x0041u32)
+    sub12.push_u32_be(1u32)
+    sub12.push_u32_be(0x0054u32)
+    sub12.push_u32_be(0x0054u32)
+    sub12.push_u32_be(3u32)
+    sub12.push_u32_be(0x0056u32)
+    sub12.push_u32_be(0x0056u32)
+    sub12.push_u32_be(2u32)
+    sub12.push_u32_be(0x1F600u32)
+    sub12.push_u32_be(0x1F600u32)
+    sub12.push_u32_be(4u32)
+
+    let cmap = std.bytes.Bytes.new()
+    cmap.push_u16_be(0u16)
+    cmap.push_u16_be(1u16)
+    cmap.push_u16_be(3u16)
+    cmap.push_u16_be(10u16)
+    cmap.push_u32_be(12u32)
+    cmap.push_bytes(sub12)
+
+    let gpos = std.bytes.Bytes.new()
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(0u16)
+    gpos.push_u16_be(10u16)
+    gpos.push_u16_be(30u16)
+    gpos.push_u16_be(48u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u32_be(TAG_SCRIPT_DFLT)
+    gpos.push_u16_be(8u16)
+    gpos.push_u16_be(4u16)
+    gpos.push_u16_be(0u16)
+    gpos.push_u16_be(0u16)
+    gpos.push_u16_be(0xFFFFu16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(0u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u32_be(TAG_FEAT_KERN)
+    gpos.push_u16_be(8u16)
+    gpos.push_u16_be(0u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(0u16)
+    gpos.push_u32_be(0u32)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(4u16)
+    gpos.push_u16_be(9u16)
+    gpos.push_u16_be(0u16)
+    gpos.push_u16_be(2u16)
+    gpos.push_u16_be(10u16)
+    gpos.push_u16_be(18u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(2u16)
+    gpos.push_u32_be(16u32)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(2u16)
+    gpos.push_u32_be(36u32)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(12u16)
+    gpos.push_u16_be(0x0004u16)
+    gpos.push_u16_be(0u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(18u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(2u16)
+    gpos.push_u16_be((-150i16).to_u16())
+    gpos.push_u32_be(0u32)
+    gpos.push_u16_be(2u16)
+    gpos.push_u16_be(32u16)
+    gpos.push_u16_be(0x0044u16)
+    gpos.push_u16_be(0u16)
+    gpos.push_u16_be(38u16)
+    gpos.push_u16_be(46u16)
+    gpos.push_u16_be(2u16)
+    gpos.push_u16_be(2u16)
+    for _ in 0..6 { gpos.push_u16_be(0u16) }
+    gpos.push_u16_be((-95i16).to_u16())
+    gpos.push_u16_be(0u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(3u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(3u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(2u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(1u16)
+    gpos.push_u16_be(1u16)
+
+    let tables: Vec<SynthTable> = [
+        SynthTable { tag: TAG_HEAD, data: build_head_table(1000u16, 1) }
+        SynthTable { tag: TAG_HHEA, data: build_hhea_table(800, -200, 0, 5u16) }
+        SynthTable { tag: TAG_MAXP, data: build_maxp_table(5u16) }
+        SynthTable { tag: TAG_HMTX, data: std.bytes.Bytes.into_vec(move hmtx) }
+        SynthTable { tag: TAG_CMAP, data: std.bytes.Bytes.into_vec(move cmap) }
+        SynthTable { tag: TAG_LOCA, data: std.bytes.Bytes.into_vec(move loca) }
+        SynthTable { tag: TAG_GLYF, data: std.bytes.Bytes.into_vec(move glyf) }
+        SynthTable { tag: TAG_GPOS, data: std.bytes.Bytes.into_vec(move gpos) }
+    ]
+    pack_sfnt_with_flavor(TAG_SFNT_TRUETYPE, mut tables)
+}
+
+priv fn build_synthetic_otf_cff() -> Vec<u8> {
+    let cff_payload: Vec<u8> = [
+        1u8, 0u8, 4u8, 1u8, 0u8, 1u8, 1u8, 1u8,
+        0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+        0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+        0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+    ]
+    let tables: Vec<SynthTable> = [
+        SynthTable { tag: TAG_HEAD, data: build_head_table(1000u16, 0) }
+        SynthTable { tag: TAG_MAXP, data: build_maxp_table(2u16) }
+        SynthTable { tag: TAG_CFF, data: move cff_payload }
+    ]
+    pack_sfnt_with_flavor(TAG_SFNT_OTTO, mut tables)
+}
+
+// ── SFNT / glyf / loca / hmtx Structural Verification Helpers ────────────────
+
+@derive(Copy, Eq)
+priv struct SfntTable {
+    tag: u32
+    checksum: u32
+    offset: u64
+    length: u64
+}
+
+priv fn parse_sfnt_directory(sfnt: [u8]) -> Vec<SfntTable> fails { Error } {
+    assert (sfnt.len() & 3) == 0
+    assert sfnt.len() >= 12
+    let flavor = read_u32_be(sfnt, 0, "sfnt flavor")?
+    assert flavor == TAG_SFNT_TRUETYPE || flavor == TAG_SFNT_TRUE || flavor == TAG_SFNT_OTTO
+
+    let n = read_u16_be(sfnt, 4, "sfnt numTables")?.to_u64()
+    assert n > 0
+    assert sfnt.len() >= 12 + n * 16
+
+    let max_pow2: u64 = 1
+    let exp_sel: u16 = 0u16
+    while max_pow2 * 2 <= n {
+        max_pow2 *= 2
+        exp_sel += 1u16
+    }
+    let exp_sr = (max_pow2 * 16).to_u16()
+    let exp_rs = (n * 16 - max_pow2 * 16).to_u16()
+    assert read_u16_be(sfnt, 6, "sfnt searchRange")? == exp_sr
+    assert read_u16_be(sfnt, 8, "sfnt entrySelector")? == exp_sel
+    assert read_u16_be(sfnt, 10, "sfnt rangeShift")? == exp_rs
+
+    let out: Vec<SfntTable> = Vec.with_capacity(n)
+    for i in 0..n {
+        let rec = 12 + i * 16
+        let tag = read_u32_be(sfnt, rec, "dir tag")?
+        let checksum = read_u32_be(sfnt, rec + 4, "dir checksum")?
+        let offset = read_u32_be(sfnt, rec + 8, "dir offset")?.to_u64()
+        let length = read_u32_be(sfnt, rec + 12, "dir length")?.to_u64()
+        assert (offset & 3) == 0
+        assert has_bytes(sfnt, offset, length)
+        out.push(SfntTable { tag, checksum, offset, length })
+    }
+    out
+}
+
+priv fn find_sfnt_table(dir: [SfntTable], tag: u32) -> Option<SfntTable> {
+    for t in dir {
+        if t.tag == tag {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn assert_sfnt_sorted_and_valid(sfnt: [u8]) fails { Error } {
+    let dir = parse_sfnt_directory(sfnt)?
+    let prev_tag: u32 = 0u32
+    let has_head = false
+    for i in 0..dir.len() {
+        let t = dir[i]
+        if i > 0 {
+            assert t.tag > prev_tag
+        }
+        prev_tag = t.tag
+
+        let slice = sfnt[t.offset..t.offset + t.length]
+        if t.tag == TAG_HEAD && t.length >= 54 {
+            has_head = true
+            let head_copy: Vec<u8> = []
+            append_slice_to_vec(mut head_copy, slice, 0, slice.len())
+            head_copy.put_u32_be(8, 0u32)
+            assert sfnt_checksum(head_copy) == t.checksum
+        } else {
+            assert sfnt_checksum(slice) == t.checksum
+        }
+    }
+    if has_head {
+        assert sfnt_checksum(sfnt) == 0xB1B0AFBAu32
+    }
+}
+
+priv fn assert_sfnt_tables_equal(actual: [u8], expected: [u8], ignore_head_checksum_adj: bool) fails { Error } {
+    let a_dir = parse_sfnt_directory(actual)?
+    let e_dir = parse_sfnt_directory(expected)?
+    assert a_dir.len() == e_dir.len()
+
+    for et in e_dir {
+        let .Some(at) = find_sfnt_table(a_dir, et.tag) else {
+            assert false
+            return
+        }
+        assert at.length == et.length
+        for k in 0..et.length {
+            if ignore_head_checksum_adj && et.tag == TAG_HEAD && k >= 8 && k < 12 {
+                continue
+            }
+            assert actual[at.offset + k] == expected[et.offset + k]
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct DecodedPoint {
+    x: i32
+    y: i32
+    on_curve: bool
+}
+
+@derive(Eq, Show)
+priv struct DecodedSimpleGlyph {
+    n_contours: u16
+    x_min: i16
+    y_min: i16
+    x_max: i16
+    y_max: i16
+    end_pts: Vec<u16>
+    instructions: Vec<u8>
+    overlap_simple: bool
+    points: Vec<DecodedPoint>
+}
+
+@derive(Eq, Show)
+priv struct DecodedComponent {
+    flags: u16
+    gid: u16
+    arg1: i16
+    arg2: i16
+    matrix: Vec<i16>
+}
+
+@derive(Eq, Show)
+priv struct DecodedCompositeGlyph {
+    x_min: i16
+    y_min: i16
+    x_max: i16
+    y_max: i16
+    components: Vec<DecodedComponent>
+    instructions: Vec<u8>
+}
+
+priv fn read_loca_span(
+    sfnt: [u8],
+    dir: [SfntTable],
+    index_format: i16,
+    gid: u64,
+) -> (u64, u64) fails { Error } {
+    let .Some(loca) = find_sfnt_table(dir, TAG_LOCA) else {
+        fail .UnsupportedFormat("missing loca")
+    }
+    if index_format == 0 {
+        let s = read_u16_be(sfnt, loca.offset + gid * 2, "loca16 start")?.to_u64() * 2
+        let e = read_u16_be(sfnt, loca.offset + (gid + 1) * 2, "loca16 end")?.to_u64() * 2
+        return (s, e)
+    }
+    let s = read_u32_be(sfnt, loca.offset + gid * 4, "loca32 start")?.to_u64()
+    let e = read_u32_be(sfnt, loca.offset + (gid + 1) * 4, "loca32 end")?.to_u64()
+    (s, e)
+}
+
+priv fn read_hmtx_all(
+    sfnt: [u8],
+    dir: [SfntTable],
+    num_glyphs: u64,
+    num_h_metrics: u64,
+) -> (Vec<u16>, Vec<i16>) fails { Error } {
+    let .Some(hmtx) = find_sfnt_table(dir, TAG_HMTX) else {
+        fail .UnsupportedFormat("missing hmtx")
+    }
+    let advs: Vec<u16> = Vec.with_capacity(num_glyphs)
+    let lsbs: Vec<i16> = Vec.with_capacity(num_glyphs)
+    let last_adv: u16 = 0u16
+    for i in 0..num_h_metrics {
+        let p = hmtx.offset + i * 4
+        let adv = read_u16_be(sfnt, p, "hmtx adv")?
+        let lsb = read_i16_be(sfnt, p + 2, "hmtx lsb")?
+        last_adv = adv
+        advs.push(adv)
+        lsbs.push(lsb)
+    }
+    let mono_base = hmtx.offset + num_h_metrics * 4
+    for j in 0..(num_glyphs - num_h_metrics) {
+        let lsb = read_i16_be(sfnt, mono_base + j * 2, "hmtx trailing lsb")?
+        advs.push(last_adv)
+        lsbs.push(lsb)
+    }
+    (advs, lsbs)
+}
+
+priv fn decode_simple_glyph_at(glyf: [u8], start: u64, end: u64) -> DecodedSimpleGlyph fails { Error } {
+    assert end - start >= 10
+    let n_contours_i16 = read_i16_be(glyf, start, "glyf nContours")?
+    assert n_contours_i16 > 0
+    let n_contours = n_contours_i16.to_u16()
+    let x_min = read_i16_be(glyf, start + 2, "glyf xMin")?
+    let y_min = read_i16_be(glyf, start + 4, "glyf yMin")?
+    let x_max = read_i16_be(glyf, start + 6, "glyf xMax")?
+    let y_max = read_i16_be(glyf, start + 8, "glyf yMax")?
+
+    let pos = start + 10
+    let end_pts: Vec<u16> = Vec.with_capacity(n_contours.to_u64())
+    for _ in 0..n_contours.to_u64() {
+        end_pts.push(read_u16_be(glyf, pos, "glyf endPt")?)
+        pos += 2
+    }
+    let total_points = end_pts[end_pts.len() - 1].to_u64() + 1
+
+    let inst_len = read_u16_be(glyf, pos, "glyf instLen")?.to_u64()
+    pos += 2
+    let instructions: Vec<u8> = []
+    append_slice_to_vec(mut instructions, glyf, pos, inst_len)
+    pos += inst_len
+
+    let flags: Vec<u8> = Vec.with_capacity(total_points)
+    while flags.len() < total_points {
+        assert pos < end
+        let f = glyf[pos]
+        pos += 1
+        flags.push(f)
+        if (f & 0x08u8) != 0u8 {
+            assert pos < end
+            let rep = glyf[pos].to_u64()
+            pos += 1
+            for _ in 0..rep {
+                flags.push(f)
+            }
+        }
+    }
+    assert flags.len() == total_points
+
+    let xs: Vec<i32> = Vec.with_capacity(total_points)
+    let cur_x: i32 = 0
+    for f in flags {
+        let short_x = (f & 0x02u8) != 0u8
+        let same_or_pos = (f & 0x10u8) != 0u8
+        let dx: i32 = if short_x {
+            let b = glyf[pos].to_i32()
+            pos += 1
+            if same_or_pos { b } else { -b }
+        } else if same_or_pos {
+            0
+        } else {
+            let v = read_i16_be(glyf, pos, "glyf dx16")?.to_i32()
+            pos += 2
+            v
+        }
+        cur_x += dx
+        xs.push(cur_x)
+    }
+
+    let ys: Vec<i32> = Vec.with_capacity(total_points)
+    let cur_y: i32 = 0
+    for f in flags {
+        let short_y = (f & 0x04u8) != 0u8
+        let same_or_pos = (f & 0x20u8) != 0u8
+        let dy: i32 = if short_y {
+            let b = glyf[pos].to_i32()
+            pos += 1
+            if same_or_pos { b } else { -b }
+        } else if same_or_pos {
+            0
+        } else {
+            let v = read_i16_be(glyf, pos, "glyf dy16")?.to_i32()
+            pos += 2
+            v
+        }
+        cur_y += dy
+        ys.push(cur_y)
+    }
+
+    let points: Vec<DecodedPoint> = Vec.with_capacity(total_points)
+    for i in 0..total_points {
+        points.push(DecodedPoint {
+            x: xs[i]
+            y: ys[i]
+            on_curve: (flags[i] & 0x01u8) != 0u8
+        })
+    }
+
+    DecodedSimpleGlyph {
+        n_contours
+        x_min
+        y_min
+        x_max
+        y_max
+        end_pts
+        instructions
+        overlap_simple: !flags.is_empty() && (flags[0] & 0x40u8) != 0u8
+        points
+    }
+}
+
+priv fn decode_composite_glyph_at(glyf: [u8], start: u64, end: u64) -> DecodedCompositeGlyph fails { Error } {
+    assert end - start >= 10
+    assert read_i16_be(glyf, start, "comp nContours")? == -1
+    let x_min = read_i16_be(glyf, start + 2, "comp xMin")?
+    let y_min = read_i16_be(glyf, start + 4, "comp yMin")?
+    let x_max = read_i16_be(glyf, start + 6, "comp xMax")?
+    let y_max = read_i16_be(glyf, start + 8, "comp yMax")?
+
+    let pos = start + 10
+    let components: Vec<DecodedComponent> = []
+    let has_instructions = false
+    loop {
+        let cflags = read_u16_be(glyf, pos, "comp flags")?
+        let gid = read_u16_be(glyf, pos + 2, "comp gid")?
+        pos += 4
+
+        let arg1: i16 = 0
+        let arg2: i16 = 0
+        if (cflags & 0x0001u16) != 0u16 {
+            arg1 = read_i16_be(glyf, pos, "comp arg1")?
+            arg2 = read_i16_be(glyf, pos + 2, "comp arg2")?
+            pos += 4
+        } else {
+            arg1 = glyf[pos].to_i8().to_i16()
+            arg2 = glyf[pos + 1].to_i8().to_i16()
+            pos += 2
+        }
+
+        let matrix: Vec<i16> = []
+        let m_count: u64 = if (cflags & 0x0008u16) != 0u16 {
+            1
+        } else if (cflags & 0x0040u16) != 0u16 {
+            2
+        } else if (cflags & 0x0080u16) != 0u16 {
+            4
+        } else {
+            0
+        }
+        for _ in 0..m_count {
+            matrix.push(read_i16_be(glyf, pos, "comp matrix")?)
+            pos += 2
+        }
+
+        components.push(DecodedComponent { flags: cflags, gid, arg1, arg2, matrix })
+        if (cflags & 0x0100u16) != 0u16 {
+            has_instructions = true
+        }
+        if (cflags & 0x0020u16) == 0u16 {
+            break
+        }
+    }
+
+    let instructions: Vec<u8> = []
+    if has_instructions {
+        let inst_len = read_u16_be(glyf, pos, "comp instLen")?.to_u64()
+        pos += 2
+        assert pos + inst_len <= end
+        append_slice_to_vec(mut instructions, glyf, pos, inst_len)
+    }
+
+    DecodedCompositeGlyph { x_min, y_min, x_max, y_max, components, instructions }
+}
+
+priv fn assert_all_glyphs_equal(actual_sfnt: [u8], expected_sfnt: [u8]) fails { Error } {
+    let a_dir = parse_sfnt_directory(actual_sfnt)?
+    let e_dir = parse_sfnt_directory(expected_sfnt)?
+
+    let .Some(a_head) = find_sfnt_table(a_dir, TAG_HEAD) else { assert false; return }
+    let .Some(e_head) = find_sfnt_table(e_dir, TAG_HEAD) else { assert false; return }
+    assert read_u16_be(actual_sfnt, a_head.offset + 18, "a upem")?
+        == read_u16_be(expected_sfnt, e_head.offset + 18, "e upem")?
+    let a_loc_fmt = read_i16_be(actual_sfnt, a_head.offset + 50, "a locFmt")?
+    let e_loc_fmt = read_i16_be(expected_sfnt, e_head.offset + 50, "e locFmt")?
+
+    let .Some(a_maxp) = find_sfnt_table(a_dir, TAG_MAXP) else { assert false; return }
+    let .Some(e_maxp) = find_sfnt_table(e_dir, TAG_MAXP) else { assert false; return }
+    let num_glyphs = read_u16_be(expected_sfnt, e_maxp.offset + 4, "e numGlyphs")?.to_u64()
+    assert read_u16_be(actual_sfnt, a_maxp.offset + 4, "a numGlyphs")?.to_u64() == num_glyphs
+
+    let .Some(a_hhea) = find_sfnt_table(a_dir, TAG_HHEA) else { assert false; return }
+    let .Some(e_hhea) = find_sfnt_table(e_dir, TAG_HHEA) else { assert false; return }
+    let a_nhm = read_u16_be(actual_sfnt, a_hhea.offset + 34, "a nhm")?.to_u64()
+    let e_nhm = read_u16_be(expected_sfnt, e_hhea.offset + 34, "e nhm")?.to_u64()
+    assert a_nhm == e_nhm
+
+    let a_hmtx = read_hmtx_all(actual_sfnt, a_dir, num_glyphs, a_nhm)?
+    let e_hmtx = read_hmtx_all(expected_sfnt, e_dir, num_glyphs, e_nhm)?
+    assert a_hmtx.0 == e_hmtx.0
+    assert a_hmtx.1 == e_hmtx.1
+
+    let .Some(a_glyf_t) = find_sfnt_table(a_dir, TAG_GLYF) else { assert false; return }
+    let .Some(e_glyf_t) = find_sfnt_table(e_dir, TAG_GLYF) else { assert false; return }
+    let a_glyf = actual_sfnt[a_glyf_t.offset..a_glyf_t.offset + a_glyf_t.length]
+    let e_glyf = expected_sfnt[e_glyf_t.offset..e_glyf_t.offset + e_glyf_t.length]
+
+    for gid in 0..num_glyphs {
+        let a_span = read_loca_span(actual_sfnt, a_dir, a_loc_fmt, gid)?
+        let e_span = read_loca_span(expected_sfnt, e_dir, e_loc_fmt, gid)?
+        let a_empty = a_span.0 == a_span.1
+        let e_empty = e_span.0 == e_span.1
+        assert a_empty == e_empty
+        if a_empty { continue }
+
+        let a_nc = read_i16_be(a_glyf, a_span.0, "a nc")?
+        let e_nc = read_i16_be(e_glyf, e_span.0, "e nc")?
+        assert a_nc == e_nc
+        if e_nc == -1 {
+            let ac = decode_composite_glyph_at(a_glyf, a_span.0, a_span.1)?
+            let ec = decode_composite_glyph_at(e_glyf, e_span.0, e_span.1)?
+            assert ac == ec
+        } else {
+            let asg = decode_simple_glyph_at(a_glyf, a_span.0, a_span.1)?
+            let esg = decode_simple_glyph_at(e_glyf, e_span.0, e_span.1)?
+            assert asg == esg
+        }
+    }
+}
+
+// ── WOFF 1.0 Test Encoder ────────────────────────────────────────────────────
+
+priv struct Woff1BuildTable {
+    tag: u32
+    checksum: u32
+    orig_len: u32
+    payload: Vec<u8>
+}
+
+priv fn pack_sfnt_to_woff1(
+    sfnt: [u8],
+    compress_tables: bool,
+    meta_bytes: [u8],
+    priv_bytes: [u8],
+) -> (Vec<u8>, u64) {
+    let flavor = (sfnt[0].to_u32() << 24u32)
+        | (sfnt[1].to_u32() << 16u32)
+        | (sfnt[2].to_u32() << 8u32)
+        | sfnt[3].to_u32()
+    let num_tables = ((sfnt[4].to_u16() << 8u16) | sfnt[5].to_u16()).to_u64()
+
+    let built: Vec<Woff1BuildTable> = Vec.with_capacity(num_tables)
+    let compressed_count: u64 = 0
+    let total_sfnt_size: u64 = 12 + num_tables * 16
+
+    for i in 0..num_tables {
+        let rec = 12 + i * 16
+        let tag = (sfnt[rec].to_u32() << 24u32)
+            | (sfnt[rec + 1].to_u32() << 16u32)
+            | (sfnt[rec + 2].to_u32() << 8u32)
+            | sfnt[rec + 3].to_u32()
+        let checksum = (sfnt[rec + 4].to_u32() << 24u32)
+            | (sfnt[rec + 5].to_u32() << 16u32)
+            | (sfnt[rec + 6].to_u32() << 8u32)
+            | sfnt[rec + 7].to_u32()
+        let off = ((sfnt[rec + 8].to_u32() << 24u32)
+            | (sfnt[rec + 9].to_u32() << 16u32)
+            | (sfnt[rec + 10].to_u32() << 8u32)
+            | sfnt[rec + 11].to_u32()).to_u64()
+        let orig_len = ((sfnt[rec + 12].to_u32() << 24u32)
+            | (sfnt[rec + 13].to_u32() << 16u32)
+            | (sfnt[rec + 14].to_u32() << 8u32)
+            | sfnt[rec + 15].to_u32()).to_u64()
+
+        let raw = sfnt[off..off + orig_len]
+        let payload: Vec<u8> = []
+        if compress_tables && orig_len > 0 {
+            let z = std.compress.deflate.deflate_zlib(raw)
+            if z.len() < orig_len {
+                payload = move z
+                compressed_count += 1
+            } else {
+                let copy_b = std.bytes.Bytes.with_capacity(orig_len)
+                copy_b.push_bytes(raw)
+                payload = std.bytes.Bytes.into_vec(move copy_b)
+            }
+        } else {
+            let copy_b = std.bytes.Bytes.with_capacity(orig_len)
+            copy_b.push_bytes(raw)
+            payload = std.bytes.Bytes.into_vec(move copy_b)
+        }
+
+        total_sfnt_size += (orig_len + 3) & ~3
+        built.push(Woff1BuildTable {
+            tag
+            checksum
+            orig_len: orig_len.to_u32()
+            payload
+        })
+    }
+
+    let cur_off: u64 = 44 + num_tables * 20
+    let woff_offsets: Vec<u32> = Vec.with_capacity(num_tables)
+    for t in built {
+        woff_offsets.push(cur_off.to_u32())
+        cur_off += (t.payload.len() + 3) & ~3
+    }
+
+    let meta_off: u32 = if !meta_bytes.is_empty() { cur_off.to_u32() } else { 0u32 }
+    if !meta_bytes.is_empty() {
+        cur_off += (meta_bytes.len() + 3) & ~3
+    }
+    let priv_off: u32 = if !priv_bytes.is_empty() { cur_off.to_u32() } else { 0u32 }
+    if !priv_bytes.is_empty() {
+        cur_off += priv_bytes.len()
+    }
+    let total_woff_len = cur_off
+
+    let out = std.bytes.Bytes.with_capacity(total_woff_len)
+    out.push_u32_be(0x774F4646u32)
+    out.push_u32_be(flavor)
+    out.push_u32_be(total_woff_len.to_u32())
+    out.push_u16_be(num_tables.to_u16())
+    out.push_u16_be(0u16)
+    out.push_u32_be(total_sfnt_size.to_u32())
+    out.push_u16_be(1u16)
+    out.push_u16_be(0u16)
+    out.push_u32_be(meta_off)
+    out.push_u32_be(meta_bytes.len().to_u32())
+    out.push_u32_be(meta_bytes.len().to_u32())
+    out.push_u32_be(priv_off)
+    out.push_u32_be(priv_bytes.len().to_u32())
+
+    for i in 0..num_tables {
+        out.push_u32_be(built[i].tag)
+        out.push_u32_be(woff_offsets[i])
+        out.push_u32_be(built[i].payload.len().to_u32())
+        out.push_u32_be(built[i].orig_len)
+        out.push_u32_be(built[i].checksum)
+    }
+
+    for t in built {
+        out.push_bytes(t.payload)
+        pad4(mut out)
+    }
+    if !meta_bytes.is_empty() {
+        out.push_bytes(meta_bytes)
+        pad4(mut out)
+    }
+    if !priv_bytes.is_empty() {
+        out.push_bytes(priv_bytes)
+    }
+
+    (std.bytes.Bytes.into_vec(move out), compressed_count)
+}
+
+priv fn put_u32_be_vec(mut buf: Vec<u8>, at: u64, v: u32) {
+    buf[at] = ((v >> 24u32) & 0xFFu32).to_u8()
+    buf[at + 1] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[at + 2] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[at + 3] = (v & 0xFFu32).to_u8()
+}
+
+priv fn put_u16_be_vec(mut buf: Vec<u8>, at: u64, v: u16) {
+    buf[at] = ((v >> 8u16) & 0xFFu16).to_u8()
+    buf[at + 1] = (v & 0xFFu16).to_u8()
+}
+
+// ── WOFF 2.0 Pure-Blood Test Encoders ────────────────────────────────────────
+
+/// Encode arbitrary bytes as a valid RFC 7932 Brotli stream of uncompressed meta-blocks.
+priv fn pack_uncompressed_brotli(raw: [u8]) -> Vec<u8> {
+    if raw.is_empty() {
+        return [0x06u8]
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + (raw.len() / 65536 + 1) * 3 + 1)
+    let off: u64 = 0
+    while off < raw.len() {
+        let chunk = std.num.min(raw.len() - off, 65536)
+        let m = (chunk - 1).to_u32()
+        let hdr: u32 = if off == 0 {
+            (m << 4u32) | (1u32 << 20u32)
+        } else {
+            (m << 3u32) | (1u32 << 19u32)
+        }
+        out.push_byte((hdr & 0xFFu32).to_u8())
+        out.push_byte(((hdr >> 8u32) & 0xFFu32).to_u8())
+        out.push_byte(((hdr >> 16u32) & 0xFFu32).to_u8())
+        out.push_bytes(raw[off..off + chunk])
+        off += chunk
+    }
+    out.push_byte(0x03u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_uint_base128(mut out: std.bytes.Bytes, v: u32) {
+    if v < 0x80u32 {
+        out.push_byte(v.to_u8())
+        return
+    }
+    let tmp: [u8; 5] = [0u8; 5]
+    let n: u64 = 0
+    let cur = v
+    while cur > 0u32 {
+        tmp[n] = (cur & 0x7Fu32).to_u8()
+        cur >>= 7u32
+        n += 1
+    }
+    for i in 0..n {
+        let idx = n - 1 - i
+        let b = tmp[idx]
+        if idx > 0 {
+            out.push_byte(b | 0x80u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_255uint16(mut out: std.bytes.Bytes, v: u16) {
+    if v < 253u16 {
+        out.push_byte(v.to_u8())
+    } else if v < 508u16 {
+        out.push_byte(255u8)
+        out.push_byte((v - 253u16).to_u8())
+    } else if v < 762u16 {
+        out.push_byte(254u8)
+        out.push_byte((v - 506u16).to_u8())
+    } else {
+        out.push_byte(253u8)
+        out.push_u16_be(v)
+    }
+}
+
+priv fn woff2_find_known_tag(tag: u32) -> u8 {
+    for i in 0..63 {
+        if WOFF2_KNOWN_TAGS[i] == tag {
+            return i.to_u8()
+        }
+    }
+    63u8
+}
+
+priv struct Woff2TestTable {
+    tag: u32
+    xform_ver: u8
+    orig_len: u32
+    has_xform_len: bool
+    force_explicit_tag: bool
+    payload: Vec<u8>
+}
+
+priv fn pack_woff2_tables_ext(
+    flavor: u32,
+    tables: Vec<Woff2TestTable>,
+    meta_bytes: [u8],
+    priv_bytes: [u8],
+) -> Vec<u8> {
+    let dir = std.bytes.Bytes.new()
+    let raw_stream = std.bytes.Bytes.new()
+    let total_sfnt: u64 = 12 + tables.len() * 16
+
+    for t in tables {
+        let idx: u8 = if t.force_explicit_tag { 63u8 } else { woff2_find_known_tag(t.tag) }
+        let flags: u8 = ((t.xform_ver & 3u8) << 6u8) | (idx & 0x3Fu8)
+        dir.push_byte(flags)
+        if idx == 63u8 {
+            dir.push_u32_be(t.tag)
+        }
+        push_uint_base128(mut dir, t.orig_len)
+        if t.has_xform_len {
+            push_uint_base128(mut dir, t.payload.len().to_u32())
+        }
+        raw_stream.push_bytes(t.payload)
+        total_sfnt += (t.orig_len.to_u64() + 3) & ~3
+    }
+
+    let raw_vec = std.bytes.Bytes.into_vec(move raw_stream)
+    let comp = pack_uncompressed_brotli(raw_vec)
+    let dir_vec = std.bytes.Bytes.into_vec(move dir)
+    let comp_end = 48 + dir_vec.len() + comp.len()
+    let cur_off = (comp_end + 3) & ~3
+
+    let meta_off: u32 = if !meta_bytes.is_empty() { cur_off.to_u32() } else { 0u32 }
+    if !meta_bytes.is_empty() {
+        cur_off += (meta_bytes.len() + 3) & ~3
+    }
+    let priv_off: u32 = if !priv_bytes.is_empty() { cur_off.to_u32() } else { 0u32 }
+    if !priv_bytes.is_empty() {
+        cur_off += priv_bytes.len()
+    }
+    let total_len = if meta_bytes.is_empty() && priv_bytes.is_empty() { comp_end } else { cur_off }
+
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_u32_be(0x774F4632u32)
+    out.push_u32_be(flavor)
+    out.push_u32_be(total_len.to_u32())
+    out.push_u16_be(tables.len().to_u16())
+    out.push_u16_be(0u16)
+    out.push_u32_be(total_sfnt.to_u32())
+    out.push_u32_be(comp.len().to_u32())
+    out.push_u16_be(1u16)
+    out.push_u16_be(0u16)
+    out.push_u32_be(meta_off)
+    out.push_u32_be(meta_bytes.len().to_u32())
+    out.push_u32_be(meta_bytes.len().to_u32())
+    out.push_u32_be(priv_off)
+    out.push_u32_be(priv_bytes.len().to_u32())
+    out.push_bytes(dir_vec)
+    out.push_bytes(comp)
+    if !meta_bytes.is_empty() || !priv_bytes.is_empty() {
+        pad4(mut out)
+    }
+    if !meta_bytes.is_empty() {
+        out.push_bytes(meta_bytes)
+        pad4(mut out)
+    }
+    if !priv_bytes.is_empty() {
+        out.push_bytes(priv_bytes)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pack_woff2_tables(flavor: u32, tables: Vec<Woff2TestTable>) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    pack_woff2_tables_ext(flavor, tables, empty, empty)
+}
+
+priv fn pack_sfnt_to_woff2_untransformed(
+    sfnt: [u8],
+    force_explicit_first: bool,
+    meta_bytes: [u8],
+    priv_bytes: [u8],
+) -> Vec<u8> {
+    let flavor = (sfnt[0].to_u32() << 24u32)
+        | (sfnt[1].to_u32() << 16u32)
+        | (sfnt[2].to_u32() << 8u32)
+        | sfnt[3].to_u32()
+    let num_tables = ((sfnt[4].to_u16() << 8u16) | sfnt[5].to_u16()).to_u64()
+    let tables: Vec<Woff2TestTable> = Vec.with_capacity(num_tables)
+
+    for i in 0..num_tables {
+        let rec = 12 + i * 16
+        let tag = (sfnt[rec].to_u32() << 24u32)
+            | (sfnt[rec + 1].to_u32() << 16u32)
+            | (sfnt[rec + 2].to_u32() << 8u32)
+            | sfnt[rec + 3].to_u32()
+        let off = ((sfnt[rec + 8].to_u32() << 24u32)
+            | (sfnt[rec + 9].to_u32() << 16u32)
+            | (sfnt[rec + 10].to_u32() << 8u32)
+            | sfnt[rec + 11].to_u32()).to_u64()
+        let orig_len = ((sfnt[rec + 12].to_u32() << 24u32)
+            | (sfnt[rec + 13].to_u32() << 16u32)
+            | (sfnt[rec + 14].to_u32() << 8u32)
+            | sfnt[rec + 15].to_u32()).to_u64()
+
+        let copy_b = std.bytes.Bytes.with_capacity(orig_len)
+        copy_b.push_bytes(sfnt[off..off + orig_len])
+        let xform_ver: u8 = if tag == TAG_GLYF || tag == TAG_LOCA { 3u8 } else { 0u8 }
+        tables.push(Woff2TestTable {
+            tag
+            xform_ver
+            orig_len: orig_len.to_u32()
+            has_xform_len: false
+            force_explicit_tag: force_explicit_first && i == 0
+            payload: std.bytes.Bytes.into_vec(move copy_b)
+        })
+    }
+
+    pack_woff2_tables_ext(flavor, tables, meta_bytes, priv_bytes)
+}
+
+/// Encode a single WOFF2 triplet delta `(dx, dy)` + `on_curve` bit into `flagStream` and `glyphStream`.
+priv fn push_woff2_triplet(
+    mut flags: std.bytes.Bytes,
+    mut coords: std.bytes.Bytes,
+    dx: i32,
+    dy: i32,
+    on_curve: bool,
+    force_band: u8,
+) {
+    let oc_mask: u8 = if on_curve { 0x00u8 } else { 0x80u8 }
+    let x_pos: u8 = if dx >= 0 { 1u8 } else { 0u8 }
+    let y_pos: u8 = if dy >= 0 { 1u8 } else { 0u8 }
+    let ax = (if dx >= 0 { dx } else { -dx }).to_u32()
+    let ay = (if dy >= 0 { dy } else { -dy }).to_u32()
+
+    if force_band == 0u8 && dx == 0 && ay < 1280u32 {
+        let hi = (ay >> 8u32).to_u8()
+        let lo = (ay & 0xFFu32).to_u8()
+        flags.push_byte(oc_mask | (hi * 2u8 + y_pos))
+        coords.push_byte(lo)
+        return
+    }
+    if force_band == 0u8 && dy == 0 && ax < 1280u32 {
+        let hi = (ax >> 8u32).to_u8()
+        let lo = (ax & 0xFFu32).to_u8()
+        flags.push_byte(oc_mask | (10u8 + hi * 2u8 + x_pos))
+        coords.push_byte(lo)
+        return
+    }
+    if (force_band == 0u8 || force_band == 3u8) && ax >= 1u32 && ax <= 64u32 && ay >= 1u32 && ay <= 64u32 {
+        let xm = ax - 1u32
+        let ym = ay - 1u32
+        let b0 = (((xm >> 4u32) << 4u32) | ((ym >> 4u32) << 2u32) | (y_pos.to_u32() << 1u32) | x_pos.to_u32()).to_u8()
+        let b1 = (((xm & 0x0Fu32) << 4u32) | (ym & 0x0Fu32)).to_u8()
+        flags.push_byte(oc_mask | (20u8 + b0))
+        coords.push_byte(b1)
+        return
+    }
+    if (force_band == 0u8 || force_band == 4u8) && ax >= 1u32 && ax <= 768u32 && ay >= 1u32 && ay <= 768u32 {
+        let xm = ax - 1u32
+        let ym = ay - 1u32
+        let b0 = ((xm >> 8u32) * 12u32 + (ym >> 8u32) * 4u32 + (y_pos.to_u32() << 1u32) + x_pos.to_u32()).to_u8()
+        flags.push_byte(oc_mask | (84u8 + b0))
+        coords.push_byte((xm & 0xFFu32).to_u8())
+        coords.push_byte((ym & 0xFFu32).to_u8())
+        return
+    }
+    if force_band == 5u8 && ax <= 4095u32 && ay <= 4095u32 {
+        let f = 120u8 + (y_pos << 1u8) + x_pos
+        flags.push_byte(oc_mask | f)
+        coords.push_byte(((ax >> 4u32) & 0xFFu32).to_u8())
+        coords.push_byte((((ax & 0x0Fu32) << 4u32) | ((ay >> 8u32) & 0x0Fu32)).to_u8())
+        coords.push_byte((ay & 0xFFu32).to_u8())
+        return
+    }
+    let f = 124u8 + (y_pos << 1u8) + x_pos
+    flags.push_byte(oc_mask | f)
+    coords.push_u16_be(ax.to_u16())
+    coords.push_u16_be(ay.to_u16())
+}
+
+/// Build a synthetic WOFF2 font with transformed `glyf`+`loca` (v0) and optional transformed `hmtx` (v1).
+/// Glyphs (6 total, `numberOfHMetrics = 4`):
+///   0: .notdef (empty)
+///   1: 'A' (simple rect `[100..600, 0..700]`, triplet bands 1 & 2, computed bbox)
+///   2: 'V' (curved all-off-curve oval, triplet bands 4, 5, 6, computed bbox)
+///   3: 'O' (multi-contour outer + hole, band 3 diagonal + instructions + explicit bbox + optional overlap)
+///   4: 'i' (simple rect `[80..220, 0..500]`, trailing mono hmtx lsb)
+///   5: 'é' (composite of gid 1 + scaled gid 4 with `WE_HAVE_INSTRUCTIONS` + explicit bbox)
+priv fn build_transformed_woff2(index_format: u16, hmtx_flags: u8, with_overlap_bitmap: bool) -> Vec<u8> {
+    let num_glyphs: u16 = 6u16
+    let num_h_metrics: u16 = 4u16
+
+    let n_contour = std.bytes.Bytes.new()
+    let n_points = std.bytes.Bytes.new()
+    let flag_s = std.bytes.Bytes.new()
+    let glyph_s = std.bytes.Bytes.new()
+    let comp_s = std.bytes.Bytes.new()
+    let bbox_s = std.bytes.Bytes.new()
+    let instr_s = std.bytes.Bytes.new()
+
+    // bboxBitmap (4 bytes for 6 glyphs): bit 3 ('O', 0x10) and bit 5 ('é', 0x04)
+    bbox_s.push_byte(0x14u8)
+    bbox_s.push_byte(0x00u8)
+    bbox_s.push_byte(0x00u8)
+    bbox_s.push_byte(0x00u8)
+
+    // gid 0: empty
+    n_contour.push_u16_be(0u16)
+
+    // gid 1: 'A' rect (100,0) -> (100,700) -> (600,700) -> (600,0)
+    n_contour.push_u16_be(1u16)
+    push_255uint16(mut n_points, 4u16)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 100, 0, true, 0u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 0, 700, true, 0u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 500, 0, true, 0u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 0, -700, true, 0u8)
+    push_255uint16(mut glyph_s, 0u16)
+
+    // gid 2: 'V' all-off-curve oval (50,350), (350,700), (650,350), (350,0)
+    n_contour.push_u16_be(1u16)
+    push_255uint16(mut n_points, 4u16)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 50, 350, false, 4u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 300, 350, false, 5u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 300, -350, false, 6u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, -300, -350, false, 4u8)
+    push_255uint16(mut glyph_s, 0u16)
+
+    // gid 3: 'O' two contours with inner hole + instructions + explicit bbox
+    n_contour.push_u16_be(2u16)
+    push_255uint16(mut n_points, 4u16)
+    push_255uint16(mut n_points, 4u16)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 60, 10, true, 3u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 580, 0, true, 0u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 0, 690, true, 0u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, -580, 0, true, 0u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 140, -540, true, 4u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 0, 380, true, 0u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 300, 0, true, 0u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 0, -380, true, 0u8)
+    push_255uint16(mut glyph_s, 3u16)
+    instr_s.push_byte(0xB0u8)
+    instr_s.push_byte(0x01u8)
+    instr_s.push_byte(0x20u8)
+    bbox_s.push_u16_be(60u16)
+    bbox_s.push_u16_be(10u16)
+    bbox_s.push_u16_be(640u16)
+    bbox_s.push_u16_be(700u16)
+
+    // gid 4: 'i' rect (80,0), (80,500), (220,500), (220,0)
+    n_contour.push_u16_be(1u16)
+    push_255uint16(mut n_points, 4u16)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 80, 0, true, 0u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 0, 500, true, 0u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 140, 0, true, 0u8)
+    push_woff2_triplet(mut flag_s, mut glyph_s, 0, -500, true, 0u8)
+    push_255uint16(mut glyph_s, 0u16)
+
+    // gid 5: 'é' composite (gid 1 at (0,0) + gid 4 scaled 0.5 at (150,720) + WE_HAVE_INSTRUCTIONS)
+    n_contour.push_u16_be((-1i16).to_u16())
+    bbox_s.push_u16_be(50u16)
+    bbox_s.push_u16_be(0u16)
+    bbox_s.push_u16_be(650u16)
+    bbox_s.push_u16_be(850u16)
+    comp_s.push_u16_be(0x0023u16)
+    comp_s.push_u16_be(1u16)
+    comp_s.push_u16_be(0u16)
+    comp_s.push_u16_be(0u16)
+    comp_s.push_u16_be(0x010Bu16)
+    comp_s.push_u16_be(4u16)
+    comp_s.push_u16_be(150u16)
+    comp_s.push_u16_be(720u16)
+    comp_s.push_u16_be(8192u16)
+    push_255uint16(mut glyph_s, 2u16)
+    instr_s.push_byte(0xB0u8)
+    instr_s.push_byte(0x00u8)
+
+    let xglyf = std.bytes.Bytes.new()
+    xglyf.push_u16_be(0u16)
+    xglyf.push_u16_be(if with_overlap_bitmap { 1u16 } else { 0u16 })
+    xglyf.push_u16_be(num_glyphs)
+    xglyf.push_u16_be(index_format)
+    xglyf.push_u32_be(n_contour.len().to_u32())
+    xglyf.push_u32_be(n_points.len().to_u32())
+    xglyf.push_u32_be(flag_s.len().to_u32())
+    xglyf.push_u32_be(glyph_s.len().to_u32())
+    xglyf.push_u32_be(comp_s.len().to_u32())
+    xglyf.push_u32_be(bbox_s.len().to_u32())
+    xglyf.push_u32_be(instr_s.len().to_u32())
+    xglyf.push_bytes(n_contour)
+    xglyf.push_bytes(n_points)
+    xglyf.push_bytes(flag_s)
+    xglyf.push_bytes(glyph_s)
+    xglyf.push_bytes(comp_s)
+    xglyf.push_bytes(bbox_s)
+    xglyf.push_bytes(instr_s)
+    if with_overlap_bitmap {
+        xglyf.push_byte(0x10u8) // bit 3 = gid 3 ('O')
+    }
+    let xglyf_vec = std.bytes.Bytes.into_vec(move xglyf)
+
+    let advs: [u16; 4] = [500u16, 700u16, 680u16, 720u16]
+    let prop_lsbs: [i16; 4] = [0, 100, 50, 60]
+    let mono_lsbs: [i16; 2] = [80, 50]
+    let hmtx_orig_len: u32 = num_h_metrics.to_u32() * 4u32 + (num_glyphs - num_h_metrics).to_u32() * 2u32
+    let hmtx_b = std.bytes.Bytes.new()
+    if hmtx_flags != 0u8 {
+        hmtx_b.push_byte(hmtx_flags)
+        for a in advs { hmtx_b.push_u16_be(a) }
+        if (hmtx_flags & 0x01u8) == 0u8 {
+            for l in prop_lsbs { hmtx_b.push_u16_be(l.to_u16()) }
+        }
+        if (hmtx_flags & 0x02u8) == 0u8 {
+            for l in mono_lsbs { hmtx_b.push_u16_be(l.to_u16()) }
+        }
+    } else {
+        for i in 0..4 {
+            hmtx_b.push_u16_be(advs[i])
+            hmtx_b.push_u16_be(prop_lsbs[i].to_u16())
+        }
+        for l in mono_lsbs { hmtx_b.push_u16_be(l.to_u16()) }
+    }
+    let hmtx_vec = std.bytes.Bytes.into_vec(move hmtx_b)
+
+    let seg_count: u16 = 6u16
+    let sub4 = std.bytes.Bytes.new()
+    sub4.push_u16_be(4u16)
+    sub4.push_u16_be((16 + seg_count.to_u64() * 8).to_u16())
+    sub4.push_u16_be(0u16)
+    sub4.push_u16_be(seg_count * 2u16)
+    sub4.push_u16_be(8u16)
+    sub4.push_u16_be(2u16)
+    sub4.push_u16_be(4u16)
+    let codes: [u16; 6] = [0x0041u16, 0x004Fu16, 0x0056u16, 0x0069u16, 0x00E9u16, 0xFFFFu16]
+    for c in codes { sub4.push_u16_be(c) }
+    sub4.push_u16_be(0u16)
+    for c in codes { sub4.push_u16_be(c) }
+    let deltas: [i16; 6] = [-64, -76, -84, -101, -228, 1]
+    for d in deltas { sub4.push_u16_be(d.to_u16()) }
+    for _ in 0..6 { sub4.push_u16_be(0u16) }
+
+    let cmap = std.bytes.Bytes.new()
+    cmap.push_u16_be(0u16)
+    cmap.push_u16_be(1u16)
+    cmap.push_u16_be(3u16)
+    cmap.push_u16_be(1u16)
+    cmap.push_u32_be(12u32)
+    cmap.push_bytes(sub4)
+    let cmap_vec = std.bytes.Bytes.into_vec(move cmap)
+
+    // Deliberately put the opposite indexToLocFormat in head so decode_woff2 must reconcile it
+    let wrong_head_loc: i16 = if index_format == 0u16 { 1 } else { 0 }
+    let head_vec = build_head_table(1000u16, wrong_head_loc)
+    let hhea_vec = build_hhea_table(800, -200, 100, num_h_metrics)
+    let maxp_vec = build_maxp_table(num_glyphs)
+    let os2_vec = build_os2_table(820, -180, 50, 720)
+    let loca_orig_len: u32 = (num_glyphs.to_u32() + 1u32) * (if index_format == 0u16 { 2u32 } else { 4u32 })
+
+    // Deliberately supply tables out of SFNT tag order to verify directory sorting
+    let tables: Vec<Woff2TestTable> = [
+        Woff2TestTable {
+            tag: TAG_LOCA
+            xform_ver: 0u8
+            orig_len: loca_orig_len
+            has_xform_len: true
+            force_explicit_tag: false
+            payload: []
+        }
+        Woff2TestTable {
+            tag: TAG_GLYF
+            xform_ver: 0u8
+            orig_len: 512u32
+            has_xform_len: true
+            force_explicit_tag: false
+            payload: move xglyf_vec
+        }
+        Woff2TestTable {
+            tag: TAG_HMTX
+            xform_ver: if hmtx_flags != 0u8 { 1u8 } else { 0u8 }
+            orig_len: hmtx_orig_len
+            has_xform_len: hmtx_flags != 0u8
+            force_explicit_tag: false
+            payload: move hmtx_vec
+        }
+        Woff2TestTable {
+            tag: TAG_OS2
+            xform_ver: 0u8
+            orig_len: os2_vec.len().to_u32()
+            has_xform_len: false
+            force_explicit_tag: false
+            payload: move os2_vec
+        }
+        Woff2TestTable {
+            tag: TAG_MAXP
+            xform_ver: 0u8
+            orig_len: maxp_vec.len().to_u32()
+            has_xform_len: false
+            force_explicit_tag: false
+            payload: move maxp_vec
+        }
+        Woff2TestTable {
+            tag: TAG_HHEA
+            xform_ver: 0u8
+            orig_len: hhea_vec.len().to_u32()
+            has_xform_len: false
+            force_explicit_tag: false
+            payload: move hhea_vec
+        }
+        Woff2TestTable {
+            tag: TAG_HEAD
+            xform_ver: 0u8
+            orig_len: head_vec.len().to_u32()
+            has_xform_len: false
+            force_explicit_tag: false
+            payload: move head_vec
+        }
+        Woff2TestTable {
+            tag: TAG_CMAP
+            xform_ver: 0u8
+            orig_len: cmap_vec.len().to_u32()
+            has_xform_len: false
+            force_explicit_tag: false
+            payload: move cmap_vec
+        }
+    ]
+    pack_woff2_tables(TAG_SFNT_TRUETYPE, tables)
+}
+
+priv fn assert_woff1_fails(buf: [u8]) {
+    let failed = try {
+        let _ = decode_woff1(buf)?
+        false
+    } catch {
+        Error.Truncated(_) | Error.UnsupportedFormat(_) => true
+    }
+    assert failed
+}
+
+priv fn assert_woff2_fails(buf: [u8]) {
+    let failed = try {
+        let _ = decode_woff2(buf)?
+        false
+    } catch {
+        Error.Truncated(_) | Error.UnsupportedFormat(_) => true
+    }
+    assert failed
+}
+
+// ── Top-Level Dispatch & Error API Tests ─────────────────────────────────────
+
+test "is_woff, decode, decode_if_woff, and Error.message handle WOFF1, WOFF2, and raw SFNT" {
+    let empty: Vec<u8> = []
+    let ttf = build_synthetic_ttf(1000u16, false)
+    let woff1 = pack_sfnt_to_woff1(ttf, true, empty, empty).0
+    let woff2 = pack_sfnt_to_woff2_untransformed(ttf, false, empty, empty)
+
+    assert !is_woff(empty)
+    assert !is_woff(ttf)
+    assert is_woff(woff1) && is_woff1(woff1) && !is_woff2(woff1)
+    assert is_woff(woff2) && is_woff2(woff2) && !is_woff1(woff2)
+
+    // decode rejects <4 bytes with Truncated and raw TTF with UnsupportedFormat
+    let r_empty = try {
+        let _ = decode(empty)?
+        false
+    } catch {
+        Error.Truncated(_) => true
+        Error.UnsupportedFormat(_) => false
+    }
+    assert r_empty
+
+    let r_ttf = try {
+        let _ = decode(ttf)?
+        false
+    } catch {
+        Error.UnsupportedFormat(_) => true
+        Error.Truncated(_) => false
+    }
+    assert r_ttf
+
+    // decode auto-detects both WOFF 1.0 and WOFF 2.0
+    let d1 = decode(woff1)?
+    let d2 = decode(woff2)?
+    assert_sfnt_tables_equal(d1, ttf, false)?
+    assert_sfnt_sorted_and_valid(d2)?
+    assert_sfnt_tables_equal(d2, ttf, true)?
+
+    // decode_if_woff decodes WOFF1/WOFF2 and passes raw SFNT bytes through unchanged
+    assert decode_if_woff(ttf)? == ttf
+    assert decode_if_woff(woff1)? == d1
+    assert decode_if_woff(woff2)? == d2
+
+    // Error.message formatting
+    assert Error.message(.Truncated("header")).contains("header")
+    assert Error.message(.UnsupportedFormat("bad magic")).contains("bad magic")
+}
+
+// ── WOFF 1.0 Unit Tests ──────────────────────────────────────────────────────
+
+test "WOFF 1.0 compressed, uncompressed, OTF, and metadata/private roundtrip identically to SFNT" {
+    let empty: Vec<u8> = []
+    let ttf = build_synthetic_ttf(1000u16, false)
+    let packed = pack_sfnt_to_woff1(ttf, true, empty, empty)
+    let woff = packed.0
+    assert packed.1 > 0
+    assert is_woff1(woff)
+    assert !is_woff1(ttf)
+
+    let decoded_sfnt = decode_woff1(woff)?
+    assert (decoded_sfnt.len() & 3) == 0
+    assert !is_woff1(decoded_sfnt)
+    assert_sfnt_tables_equal(decoded_sfnt, ttf, false)?
+    assert_all_glyphs_equal(decoded_sfnt, ttf)?
+
+    // Long-loca TTF with non-empty metadata and private data blocks
+    let ttf_long = build_synthetic_ttf(2048u16, true)
+    let meta: Vec<u8> = [0x3Cu8, 0x6Du8, 0x2Fu8, 0x3Eu8]
+    let priv_data: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8]
+    let woff_uncomp = pack_sfnt_to_woff1(ttf_long, false, meta, priv_data).0
+    let decoded_long = decode_woff1(woff_uncomp)?
+    assert_sfnt_tables_equal(decoded_long, ttf_long, false)?
+
+    // cmap12 + GPOS TTF roundtrip
+    let gpos_ttf = build_synthetic_cmap12_gpos_ttf()
+    let gpos_woff = pack_sfnt_to_woff1(gpos_ttf, true, empty, empty).0
+    let decoded_gpos = decode_woff1(gpos_woff)?
+    assert_sfnt_tables_equal(decoded_gpos, gpos_ttf, false)?
+
+    // OpenType CFF (OTTO flavor) roundtrip
+    let otf = build_synthetic_otf_cff()
+    let otf_woff = pack_sfnt_to_woff1(otf, true, empty, empty).0
+    let decoded_otf = decode_woff1(otf_woff)?
+    assert_sfnt_tables_equal(decoded_otf, otf, false)?
+}
+
+test "WOFF 1.0 corrupt, truncated, bad-zlib, and oversized buffers fail cleanly with Error" {
+    let empty: Vec<u8> = []
+    let short3: [u8; 3] = [0x77u8, 0x4Fu8, 0x46u8]
+    let woff2_magic: [u8; 4] = [0x77u8, 0x4Fu8, 0x46u8, 0x32u8]
+    assert !is_woff1(empty)
+    assert !is_woff1(short3)
+    assert !is_woff1(woff2_magic)
+
+    let r_empty = try {
+        let _ = decode_woff1(empty)?
+        false
+    } catch {
+        Error.Truncated(_) => true
+        Error.UnsupportedFormat(_) => false
+    }
+    assert r_empty
+
+    let r_magic = try {
+        let _ = decode_woff1(woff2_magic)?
+        false
+    } catch {
+        Error.UnsupportedFormat(_) => true
+        Error.Truncated(_) => false
+    }
+    assert r_magic
+
+    let ttf = build_synthetic_ttf(1000u16, false)
+    let valid_woff = pack_sfnt_to_woff1(ttf, true, empty, empty).0
+
+    // Every truncated prefix of a valid WOFF 1.0 must fail cleanly without trapping
+    let cuts: [u64; 10] = [1, 4, 12, 43, 44, 60, 120, 200, 300, valid_woff.len() - 1]
+    for cut in cuts {
+        if cut >= valid_woff.len() { continue }
+        assert_woff1_fails(valid_woff.view_of()[0..cut])
+    }
+
+    // Invalid flavor
+    let bad_flavor = valid_woff.clone()
+    put_u32_be_vec(mut bad_flavor, 4, 0xDEADBEEFu32)
+    assert_woff1_fails(bad_flavor)
+
+    // Non-zero reserved field
+    let bad_reserved = valid_woff.clone()
+    put_u16_be_vec(mut bad_reserved, 14, 1u16)
+    assert_woff1_fails(bad_reserved)
+
+    // numTables == 0
+    let zero_tables = valid_woff.clone()
+    put_u16_be_vec(mut zero_tables, 12, 0u16)
+    assert_woff1_fails(zero_tables)
+
+    // Oversized totalSfntSize (> 32 MiB)
+    let big_sfnt = valid_woff.clone()
+    put_u32_be_vec(mut big_sfnt, 16, 33_554_433u32)
+    assert_woff1_fails(big_sfnt)
+
+    // Oversized single table origLength (> 32 MiB)
+    let big_table = valid_woff.clone()
+    put_u32_be_vec(mut big_table, 44 + 12, 40_000_000u32)
+    assert_woff1_fails(big_table)
+
+    // Sum of two tables exceeding 32 MiB (20 MiB + 20 MiB)
+    let sum_big = valid_woff.clone()
+    put_u32_be_vec(mut sum_big, 44 + 12, 20_000_000u32)
+    put_u32_be_vec(mut sum_big, 44 + 20 + 12, 20_000_000u32)
+    assert_woff1_fails(sum_big)
+
+    // compLength > origLength
+    let comp_gt_orig = valid_woff.clone()
+    let t0_comp = (comp_gt_orig[44 + 8].to_u32() << 24u32)
+        | (comp_gt_orig[44 + 9].to_u32() << 16u32)
+        | (comp_gt_orig[44 + 10].to_u32() << 8u32)
+        | comp_gt_orig[44 + 11].to_u32()
+    put_u32_be_vec(mut comp_gt_orig, 44 + 12, if t0_comp > 0u32 { t0_comp - 1u32 } else { 0u32 })
+    assert_woff1_fails(comp_gt_orig)
+
+    // Table offset overlapping WOFF header
+    let overlap_hdr = valid_woff.clone()
+    put_u32_be_vec(mut overlap_hdr, 44 + 4, 20u32)
+    assert_woff1_fails(overlap_hdr)
+
+    // Metadata & private data out of bounds
+    let bad_meta = valid_woff.clone()
+    put_u32_be_vec(mut bad_meta, 24, valid_woff.len().to_u32())
+    put_u32_be_vec(mut bad_meta, 28, 16u32)
+    assert_woff1_fails(bad_meta)
+
+    let bad_priv = valid_woff.clone()
+    put_u32_be_vec(mut bad_priv, 36, valid_woff.len().to_u32())
+    put_u32_be_vec(mut bad_priv, 40, 16u32)
+    assert_woff1_fails(bad_priv)
+
+    // Corrupt zlib payload byte inside first compressed table
+    let num_t = ((valid_woff[12].to_u16() << 8u16) | valid_woff[13].to_u16()).to_u64()
+    let comp_entry_idx: Option<u64> = .None
+    for i in 0..num_t {
+        let rec = 44 + i * 20
+        let cl = (valid_woff[rec + 8].to_u32() << 24u32)
+            | (valid_woff[rec + 9].to_u32() << 16u32)
+            | (valid_woff[rec + 10].to_u32() << 8u32)
+            | valid_woff[rec + 11].to_u32()
+        let ol = (valid_woff[rec + 12].to_u32() << 24u32)
+            | (valid_woff[rec + 13].to_u32() << 16u32)
+            | (valid_woff[rec + 14].to_u32() << 8u32)
+            | valid_woff[rec + 15].to_u32()
+        if cl < ol && cl >= 4u32 {
+            comp_entry_idx = .Some(i)
+            break
+        }
+    }
+    assert comp_entry_idx.is_some()
+    if comp_entry_idx is .Some(ci) {
+        let rec = 44 + ci * 20
+        let off = ((valid_woff[rec + 4].to_u32() << 24u32)
+            | (valid_woff[rec + 5].to_u32() << 16u32)
+            | (valid_woff[rec + 6].to_u32() << 8u32)
+            | valid_woff[rec + 7].to_u32()).to_u64()
+        let bad_zlib = valid_woff.clone()
+        bad_zlib[off + 2] = bad_zlib[off + 2] ^ 0xFFu8
+        assert_woff1_fails(bad_zlib)
+    }
+
+    // Valid zlib stream whose inflated length differs from declared origLength (short & zip-bomb)
+    let raw_small: Vec<u8> = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+    ]
+    let z_small = std.compress.deflate.deflate_zlib(raw_small)
+    assert z_small.len() < raw_small.len()
+
+    let data_off: u32 = 64u32
+    let padded_z = ((z_small.len() + 3) & ~3).to_u32()
+
+    // Case A: declared origLength larger than decompressed length (64 vs 32)
+    let mismatch_short = std.bytes.Bytes.new()
+    mismatch_short.push_u32_be(0x774F4646u32)
+    mismatch_short.push_u32_be(TAG_SFNT_TRUETYPE)
+    mismatch_short.push_u32_be(data_off + padded_z)
+    mismatch_short.push_u16_be(1u16)
+    mismatch_short.push_u16_be(0u16)
+    mismatch_short.push_u32_be(28u32 + 64u32)
+    mismatch_short.push_u16_be(1u16)
+    mismatch_short.push_u16_be(0u16)
+    for _ in 0..5 { mismatch_short.push_u32_be(0u32) }
+    mismatch_short.push_u32_be(TAG_HEAD)
+    mismatch_short.push_u32_be(data_off)
+    mismatch_short.push_u32_be(z_small.len().to_u32())
+    mismatch_short.push_u32_be(64u32)
+    mismatch_short.push_u32_be(0u32)
+    mismatch_short.push_bytes(z_small)
+    pad4(mut mismatch_short)
+    assert_woff1_fails(mismatch_short)
+
+    // Case B: declared origLength smaller than decompressed length (zip-bomb bound)
+    let claim_orig = (z_small.len() + 2).to_u32()
+    let claim_padded = (claim_orig + 3u32) & ~3u32
+    let mismatch_bomb = std.bytes.Bytes.new()
+    mismatch_bomb.push_u32_be(0x774F4646u32)
+    mismatch_bomb.push_u32_be(TAG_SFNT_TRUETYPE)
+    mismatch_bomb.push_u32_be(data_off + padded_z)
+    mismatch_bomb.push_u16_be(1u16)
+    mismatch_bomb.push_u16_be(0u16)
+    mismatch_bomb.push_u32_be(28u32 + claim_padded)
+    mismatch_bomb.push_u16_be(1u16)
+    mismatch_bomb.push_u16_be(0u16)
+    for _ in 0..5 { mismatch_bomb.push_u32_be(0u32) }
+    mismatch_bomb.push_u32_be(TAG_HEAD)
+    mismatch_bomb.push_u32_be(data_off)
+    mismatch_bomb.push_u32_be(z_small.len().to_u32())
+    mismatch_bomb.push_u32_be(claim_orig)
+    mismatch_bomb.push_u32_be(0u32)
+    mismatch_bomb.push_bytes(z_small)
+    pad4(mut mismatch_bomb)
+    assert_woff1_fails(mismatch_bomb)
+}
+
+// ── WOFF 2.0 Unit Tests ──────────────────────────────────────────────────────
+
+test "WOFF 2.0 untransformed web font (known + explicit tags, OTF, metadata) roundtrips identically to SFNT" {
+    let empty: Vec<u8> = []
+    let ttf = build_synthetic_ttf(1000u16, false)
+    let meta: Vec<u8> = [0x3Cu8, 0x6Du8, 0x2Fu8, 0x3Eu8]
+    let priv_data: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
+    let woff2 = pack_sfnt_to_woff2_untransformed(ttf, true, meta, priv_data)
+
+    assert is_woff2(woff2)
+    assert !is_woff1(woff2)
+    assert !is_woff2(ttf)
+
+    let decoded_sfnt = decode_woff2(woff2)?
+    assert !is_woff2(decoded_sfnt)
+    assert_sfnt_sorted_and_valid(decoded_sfnt)?
+    assert_sfnt_tables_equal(decoded_sfnt, ttf, true)?
+    assert_all_glyphs_equal(decoded_sfnt, ttf)?
+
+    // cmap12 + GPOS TTF roundtrip
+    let gpos_ttf = build_synthetic_cmap12_gpos_ttf()
+    let gpos_w2 = pack_sfnt_to_woff2_untransformed(gpos_ttf, false, empty, empty)
+    let decoded_gpos = decode_woff2(gpos_w2)?
+    assert_sfnt_sorted_and_valid(decoded_gpos)?
+    assert_sfnt_tables_equal(decoded_gpos, gpos_ttf, true)?
+
+    // OpenType CFF (OTTO flavor) roundtrip
+    let otf = build_synthetic_otf_cff()
+    let otf_w2 = pack_sfnt_to_woff2_untransformed(otf, false, empty, empty)
+    let decoded_otf = decode_woff2(otf_w2)?
+    assert_sfnt_sorted_and_valid(decoded_otf)?
+    assert_sfnt_tables_equal(decoded_otf, otf, true)?
+}
+
+test "WOFF 2.0 transformed glyf + loca (v0) and hmtx (v1) reconstruct simple, curved, multi-contour, and composite glyphs" {
+    // Verify known-tag table boundaries (index 0=cmap, 10=glyf, 11=loca, 62=Sill)
+    assert WOFF2_KNOWN_TAGS[0] == TAG_CMAP
+    assert WOFF2_KNOWN_TAGS[10] == TAG_GLYF
+    assert WOFF2_KNOWN_TAGS[11] == TAG_LOCA
+    assert WOFF2_KNOWN_TAGS[62] == 0x53696C6Cu32
+
+    // Case 1: short loca (indexFormat=0) + hmtx flags=0x03 + overlapSimpleBitmap
+    let w2_short = build_transformed_woff2(0u16, 0x03u8, true)
+    let sfnt_short = decode_woff2(w2_short)?
+    assert_sfnt_sorted_and_valid(sfnt_short)?
+
+    let dir = parse_sfnt_directory(sfnt_short)?
+    let .Some(head_t) = find_sfnt_table(dir, TAG_HEAD) else { assert false; return }
+    assert read_u16_be(sfnt_short, head_t.offset + 18, "upem")? == 1000u16
+    assert read_i16_be(sfnt_short, head_t.offset + 50, "indexToLocFormat")? == 0
+
+    let .Some(maxp_t) = find_sfnt_table(dir, TAG_MAXP) else { assert false; return }
+    assert read_u16_be(sfnt_short, maxp_t.offset + 4, "numGlyphs")? == 6u16
+
+    // Reconstructed hmtx advances (trailing glyphs 4 & 5 inherit last advance 720) & LSBs from glyf xMin
+    let hmtx = read_hmtx_all(sfnt_short, dir, 6, 4)?
+    assert hmtx.0 == [500u16, 700u16, 680u16, 720u16, 720u16, 720u16]
+    assert hmtx.1 == [0, 100, 50, 60, 80, 50]
+
+    let .Some(glyf_t) = find_sfnt_table(dir, TAG_GLYF) else { assert false; return }
+    let glyf = sfnt_short[glyf_t.offset..glyf_t.offset + glyf_t.length]
+
+    // gid 0: empty
+    let s0 = read_loca_span(sfnt_short, dir, 0, 0)?
+    assert s0.0 == s0.1
+
+    // gid 1: 'A' simple rectangle [100..600, 0..700]
+    let s1 = read_loca_span(sfnt_short, dir, 0, 1)?
+    let g1 = decode_simple_glyph_at(glyf, s1.0, s1.1)?
+    assert g1.n_contours == 1u16
+    assert g1.x_min == 100 && g1.y_min == 0 && g1.x_max == 600 && g1.y_max == 700
+    assert g1.end_pts == [3u16]
+    assert g1.instructions.is_empty()
+    assert !g1.overlap_simple
+    assert g1.points == [
+        DecodedPoint { x: 100, y: 0, on_curve: true }
+        DecodedPoint { x: 100, y: 700, on_curve: true }
+        DecodedPoint { x: 600, y: 700, on_curve: true }
+        DecodedPoint { x: 600, y: 0, on_curve: true }
+    ]
+
+    // gid 2: 'V' curved all-off-curve oval (triplet bands 4/5/6)
+    let s2 = read_loca_span(sfnt_short, dir, 0, 2)?
+    let g2 = decode_simple_glyph_at(glyf, s2.0, s2.1)?
+    assert g2.n_contours == 1u16
+    assert g2.x_min == 50 && g2.y_min == 0 && g2.x_max == 650 && g2.y_max == 700
+    assert !g2.overlap_simple
+    assert g2.points == [
+        DecodedPoint { x: 50, y: 350, on_curve: false }
+        DecodedPoint { x: 350, y: 700, on_curve: false }
+        DecodedPoint { x: 650, y: 350, on_curve: false }
+        DecodedPoint { x: 350, y: 0, on_curve: false }
+    ]
+
+    // gid 3: 'O' multi-contour + Band 3 + instructions + explicit bbox + OVERLAP_SIMPLE bit
+    let s3 = read_loca_span(sfnt_short, dir, 0, 3)?
+    let g3 = decode_simple_glyph_at(glyf, s3.0, s3.1)?
+    assert g3.n_contours == 2u16
+    assert g3.x_min == 60 && g3.y_min == 10 && g3.x_max == 640 && g3.y_max == 700
+    assert g3.end_pts == [3u16, 7u16]
+    assert g3.instructions == [0xB0u8, 0x01u8, 0x20u8]
+    assert g3.overlap_simple
+    assert g3.points == [
+        DecodedPoint { x: 60, y: 10, on_curve: true }
+        DecodedPoint { x: 640, y: 10, on_curve: true }
+        DecodedPoint { x: 640, y: 700, on_curve: true }
+        DecodedPoint { x: 60, y: 700, on_curve: true }
+        DecodedPoint { x: 200, y: 160, on_curve: true }
+        DecodedPoint { x: 200, y: 540, on_curve: true }
+        DecodedPoint { x: 500, y: 540, on_curve: true }
+        DecodedPoint { x: 500, y: 160, on_curve: true }
+    ]
+
+    // gid 4: 'i' simple rectangle [80..220, 0..500]
+    let s4 = read_loca_span(sfnt_short, dir, 0, 4)?
+    let g4 = decode_simple_glyph_at(glyf, s4.0, s4.1)?
+    assert g4.x_min == 80 && g4.y_min == 0 && g4.x_max == 220 && g4.y_max == 500
+    assert g4.points == [
+        DecodedPoint { x: 80, y: 0, on_curve: true }
+        DecodedPoint { x: 80, y: 500, on_curve: true }
+        DecodedPoint { x: 220, y: 500, on_curve: true }
+        DecodedPoint { x: 220, y: 0, on_curve: true }
+    ]
+
+    // gid 5: 'é' composite (gid 1 + scaled gid 4 + WE_HAVE_INSTRUCTIONS)
+    let s5 = read_loca_span(sfnt_short, dir, 0, 5)?
+    let g5 = decode_composite_glyph_at(glyf, s5.0, s5.1)?
+    assert g5.x_min == 50 && g5.y_min == 0 && g5.x_max == 650 && g5.y_max == 850
+    assert g5.components.len() == 2
+    assert g5.components[0] == DecodedComponent { flags: 0x0023u16, gid: 1u16, arg1: 0, arg2: 0, matrix: [] }
+    assert g5.components[1] == DecodedComponent { flags: 0x010Bu16, gid: 4u16, arg1: 150, arg2: 720, matrix: [8192] }
+    assert g5.instructions == [0xB0u8, 0x00u8]
+
+    // Case 2: long loca (indexFormat=1) + hmtx flags=0x01, 0x02, and untransformed 0x00 (no overlap bitmap)
+    let w2_long_p = build_transformed_woff2(1u16, 0x01u8, false)
+    let sfnt_long_p = decode_woff2(w2_long_p)?
+    assert_sfnt_sorted_and_valid(sfnt_long_p)?
+    let dir_p = parse_sfnt_directory(sfnt_long_p)?
+    let .Some(head_p) = find_sfnt_table(dir_p, TAG_HEAD) else { assert false; return }
+    assert read_i16_be(sfnt_long_p, head_p.offset + 50, "long indexToLocFormat")? == 1
+    assert read_hmtx_all(sfnt_long_p, dir_p, 6, 4)? == hmtx
+
+    let w2_long_m = build_transformed_woff2(1u16, 0x02u8, false)
+    let sfnt_long_m = decode_woff2(w2_long_m)?
+    assert_sfnt_sorted_and_valid(sfnt_long_m)?
+    assert_all_glyphs_equal(sfnt_long_m, sfnt_long_p)?
+
+    let w2_long_raw_hmtx = build_transformed_woff2(1u16, 0x00u8, false)
+    let sfnt_long_raw = decode_woff2(w2_long_raw_hmtx)?
+    assert_sfnt_sorted_and_valid(sfnt_long_raw)?
+    assert_all_glyphs_equal(sfnt_long_raw, sfnt_long_p)?
+
+    // Without overlap bitmap, gid 3 ('O') does not have OVERLAP_SIMPLE set
+    let .Some(glyf_p_t) = find_sfnt_table(dir_p, TAG_GLYF) else { assert false; return }
+    let glyf_p = sfnt_long_p[glyf_p_t.offset..glyf_p_t.offset + glyf_p_t.length]
+    let s3_p = read_loca_span(sfnt_long_p, dir_p, 1, 3)?
+    let g3_p = decode_simple_glyph_at(glyf_p, s3_p.0, s3_p.1)?
+    assert !g3_p.overlap_simple
+    assert g3_p.points == g3.points
+}
+
+test "WOFF 2.0 malformed, truncated, invalid UIntBase128, bad Brotli, and oversized inputs fail cleanly" {
+    let empty: Vec<u8> = []
+    let short3: [u8; 3] = [0x77u8, 0x4Fu8, 0x46u8]
+    let woff1_magic: [u8; 4] = [0x77u8, 0x4Fu8, 0x46u8, 0x46u8]
+    let woff2_magic: [u8; 4] = [0x77u8, 0x4Fu8, 0x46u8, 0x32u8]
+    assert !is_woff2(empty)
+    assert !is_woff2(short3)
+    assert !is_woff2(woff1_magic)
+    assert is_woff2(woff2_magic)
+
+    let r_empty = try {
+        let _ = decode_woff2(empty)?
+        false
+    } catch {
+        Error.Truncated(_) => true
+        Error.UnsupportedFormat(_) => false
+    }
+    assert r_empty
+
+    let r_magic = try {
+        let _ = decode_woff2(woff1_magic)?
+        false
+    } catch {
+        Error.UnsupportedFormat(_) => true
+        Error.Truncated(_) => false
+    }
+    assert r_magic
+
+    let valid_w2 = build_transformed_woff2(0u16, 0x03u8, false)
+
+    // Truncated prefixes across header, directory, and Brotli stream
+    let cuts: [u64; 12] = [1, 4, 12, 47, 48, 50, 56, 70, 100, 160, 220, valid_w2.len() - 1]
+    for cut in cuts {
+        if cut >= valid_w2.len() { continue }
+        assert_woff2_fails(valid_w2.view_of()[0..cut])
+    }
+
+    // Invalid flavor (including unsupported ttcf collection flavor)
+    let bad_flavor = valid_w2.clone()
+    put_u32_be_vec(mut bad_flavor, 4, TAG_TTCF)
+    assert_woff2_fails(bad_flavor)
+
+    // Non-zero reserved field
+    let bad_res = valid_w2.clone()
+    put_u16_be_vec(mut bad_res, 14, 1u16)
+    assert_woff2_fails(bad_res)
+
+    // numTables == 0
+    let zero_t = valid_w2.clone()
+    put_u16_be_vec(mut zero_t, 12, 0u16)
+    assert_woff2_fails(zero_t)
+
+    // length > bytes.len() and length < 48
+    let len_too_big = valid_w2.clone()
+    put_u32_be_vec(mut len_too_big, 8, (valid_w2.len() + 4).to_u32())
+    assert_woff2_fails(len_too_big)
+    let len_too_small = valid_w2.clone()
+    put_u32_be_vec(mut len_too_small, 8, 40u32)
+    assert_woff2_fails(len_too_small)
+
+    // Oversized totalSfntSize (> 32 MiB) & totalCompressedSize (> 32 MiB)
+    let big_sfnt = valid_w2.clone()
+    put_u32_be_vec(mut big_sfnt, 16, 33_554_433u32)
+    assert_woff2_fails(big_sfnt)
+    let big_comp = valid_w2.clone()
+    put_u32_be_vec(mut big_comp, 20, 33_554_433u32)
+    assert_woff2_fails(big_comp)
+
+    // Overlapping metadata & private data offsets inside header/compressed stream
+    let meta_overlap = valid_w2.clone()
+    put_u32_be_vec(mut meta_overlap, 28, 32u32)
+    put_u32_be_vec(mut meta_overlap, 32, 16u32)
+    assert_woff2_fails(meta_overlap)
+
+    let priv_overlap = valid_w2.clone()
+    put_u32_be_vec(mut priv_overlap, 40, 48u32)
+    put_u32_be_vec(mut priv_overlap, 44, 16u32)
+    assert_woff2_fails(priv_overlap)
+
+    // Invalid UIntBase128 encodings: leading zero, >5 bytes, u32 overflow, truncated
+    let bad_varints: Vec<Vec<u8>> = [
+        [0x80u8, 0x01u8]
+        [0x81u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8]
+        [0x90u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8]
+        [0x81u8, 0x80u8]
+    ]
+    for bv in bad_varints {
+        let b = std.bytes.Bytes.new()
+        let comp = pack_uncompressed_brotli([0u8])
+        let total_l = (48 + 1 + bv.len() + comp.len()).to_u32()
+        b.push_u32_be(0x774F4632u32)
+        b.push_u32_be(TAG_SFNT_TRUETYPE)
+        b.push_u32_be(total_l)
+        b.push_u16_be(1u16)
+        b.push_u16_be(0u16)
+        b.push_u32_be(128u32)
+        b.push_u32_be(comp.len().to_u32())
+        b.push_u16_be(1u16)
+        b.push_u16_be(0u16)
+        for _ in 0..5 { b.push_u32_be(0u32) }
+        b.push_byte(1u8)
+        b.push_bytes(bv)
+        b.push_bytes(comp)
+        assert_woff2_fails(std.bytes.Bytes.into_vec(move b))
+    }
+
+    // Valid UIntBase128 declaring a table > 32 MiB (33_554_433 bytes)
+    let over32 = std.bytes.Bytes.new()
+    let dummy_comp = pack_uncompressed_brotli([0u8])
+    let dir_over = std.bytes.Bytes.new()
+    dir_over.push_byte(1u8)
+    push_uint_base128(mut dir_over, 33_554_433u32)
+    let dir_over_v = std.bytes.Bytes.into_vec(move dir_over)
+    over32.push_u32_be(0x774F4632u32)
+    over32.push_u32_be(TAG_SFNT_TRUETYPE)
+    over32.push_u32_be((48 + dir_over_v.len() + dummy_comp.len()).to_u32())
+    over32.push_u16_be(1u16)
+    over32.push_u16_be(0u16)
+    over32.push_u32_be(64u32)
+    over32.push_u32_be(dummy_comp.len().to_u32())
+    over32.push_u16_be(1u16)
+    over32.push_u16_be(0u16)
+    for _ in 0..5 { over32.push_u32_be(0u32) }
+    over32.push_bytes(dir_over_v)
+    over32.push_bytes(dummy_comp)
+    assert_woff2_fails(std.bytes.Bytes.into_vec(move over32))
+
+    // Bad Brotli stream (corrupted bytes inside compressed payload)
+    let bad_br = valid_w2.clone()
+    let comp_sz = ((bad_br[20].to_u32() << 24u32)
+        | (bad_br[21].to_u32() << 16u32)
+        | (bad_br[22].to_u32() << 8u32)
+        | bad_br[23].to_u32()).to_u64()
+    let comp_start = bad_br.len() - comp_sz
+    bad_br[comp_start] = 0xFFu8
+    bad_br[comp_start + 1] = 0xFFu8
+    assert_woff2_fails(bad_br)
+
+    // Brotli decompression bomb bound: stream outputs 64 bytes when directory claims 8 bytes
+    let bomb_raw: Vec<u8> = []
+    for _ in 0..64 { bomb_raw.push(0x41u8) }
+    let bomb_br = pack_uncompressed_brotli(bomb_raw)
+    let bomb_w2 = std.bytes.Bytes.new()
+    bomb_w2.push_u32_be(0x774F4632u32)
+    bomb_w2.push_u32_be(TAG_SFNT_TRUETYPE)
+    bomb_w2.push_u32_be((48 + 2 + bomb_br.len()).to_u32())
+    bomb_w2.push_u16_be(1u16)
+    bomb_w2.push_u16_be(0u16)
+    bomb_w2.push_u32_be(64u32)
+    bomb_w2.push_u32_be(bomb_br.len().to_u32())
+    bomb_w2.push_u16_be(1u16)
+    bomb_w2.push_u16_be(0u16)
+    for _ in 0..5 { bomb_w2.push_u32_be(0u32) }
+    bomb_w2.push_byte(1u8)
+    bomb_w2.push_byte(8u8)
+    bomb_w2.push_bytes(bomb_br)
+    assert_woff2_fails(std.bytes.Bytes.into_vec(move bomb_w2))
+
+    // Invalid transform versions, duplicate table tags, & mismatched glyf/loca transform pairing
+    let bad_hmtx_flags = build_transformed_woff2(0u16, 0x04u8, false)
+    assert_woff2_fails(bad_hmtx_flags)
+
+    let dup_tag = pack_woff2_tables(TAG_SFNT_TRUETYPE, [
+        Woff2TestTable { tag: TAG_HEAD, xform_ver: 0u8, orig_len: 4u32, has_xform_len: false, force_explicit_tag: false, payload: [0u8, 0u8, 0u8, 0u8] }
+        Woff2TestTable { tag: TAG_HEAD, xform_ver: 0u8, orig_len: 4u32, has_xform_len: false, force_explicit_tag: true, payload: [0u8, 0u8, 0u8, 0u8] }
+    ])
+    assert_woff2_fails(dup_tag)
+
+    let z36: Vec<u8> = []
+    z36.resize_u8(36, 0u8)
+    let mismatch_gl = pack_woff2_tables(TAG_SFNT_TRUETYPE, [
+        Woff2TestTable { tag: TAG_GLYF, xform_ver: 0u8, orig_len: 36u32, has_xform_len: true, force_explicit_tag: false, payload: move z36 }
+        Woff2TestTable { tag: TAG_LOCA, xform_ver: 3u8, orig_len: 4u32, has_xform_len: false, force_explicit_tag: false, payload: [0u8, 0u8, 0u8, 0u8] }
+    ])
+    assert_woff2_fails(mismatch_gl)
+
+    // Transformed hmtx missing maxp / hhea fails cleanly
+    let hmtx_no_maxp = pack_woff2_tables(TAG_SFNT_TRUETYPE, [
+        Woff2TestTable { tag: TAG_HMTX, xform_ver: 1u8, orig_len: 4u32, has_xform_len: true, force_explicit_tag: false, payload: [0x01u8, 0x01u8, 0xF4u8] }
+    ])
+    assert_woff2_fails(hmtx_no_maxp)
+
+    // Corrupt transformed glyf: invalid indexFormat (2) and empty glyph with bbox bit set
+    let bad_glyf_hdr = std.bytes.Bytes.new()
+    bad_glyf_hdr.push_u16_be(0u16)
+    bad_glyf_hdr.push_u16_be(0u16)
+    bad_glyf_hdr.push_u16_be(1u16)
+    bad_glyf_hdr.push_u16_be(2u16)
+    for _ in 0..7 { bad_glyf_hdr.push_u32_be(0u32) }
+    let bad_ifmt_w2 = pack_woff2_tables(TAG_SFNT_TRUETYPE, [
+        Woff2TestTable { tag: TAG_GLYF, xform_ver: 0u8, orig_len: 16u32, has_xform_len: true, force_explicit_tag: false, payload: std.bytes.Bytes.into_vec(move bad_glyf_hdr) }
+        Woff2TestTable { tag: TAG_LOCA, xform_ver: 0u8, orig_len: 4u32, has_xform_len: true, force_explicit_tag: false, payload: [] }
+    ])
+    assert_woff2_fails(bad_ifmt_w2)
+
+    let empty_bbox_glyf = std.bytes.Bytes.new()
+    empty_bbox_glyf.push_u16_be(0u16)
+    empty_bbox_glyf.push_u16_be(0u16)
+    empty_bbox_glyf.push_u16_be(1u16)
+    empty_bbox_glyf.push_u16_be(0u16)
+    empty_bbox_glyf.push_u32_be(2u32)
+    empty_bbox_glyf.push_u32_be(0u32)
+    empty_bbox_glyf.push_u32_be(0u32)
+    empty_bbox_glyf.push_u32_be(0u32)
+    empty_bbox_glyf.push_u32_be(0u32)
+    empty_bbox_glyf.push_u32_be(12u32)
+    empty_bbox_glyf.push_u32_be(0u32)
+    empty_bbox_glyf.push_u16_be(0u16)
+    empty_bbox_glyf.push_byte(0x80u8)
+    for _ in 0..11 { empty_bbox_glyf.push_byte(0u8) }
+    let bad_empty_bbox_w2 = pack_woff2_tables(TAG_SFNT_TRUETYPE, [
+        Woff2TestTable { tag: TAG_GLYF, xform_ver: 0u8, orig_len: 16u32, has_xform_len: true, force_explicit_tag: false, payload: std.bytes.Bytes.into_vec(move empty_bbox_glyf) }
+        Woff2TestTable { tag: TAG_LOCA, xform_ver: 0u8, orig_len: 4u32, has_xform_len: true, force_explicit_tag: false, payload: [] }
+    ])
+    assert_woff2_fails(bad_empty_bbox_w2)
+}
+
+// ── Optional Real System / Third-Party Font Tests (Skip Cleanly in CI) ───────
+
+test "real AdwaitaSans-Regular.ttf roundtrips through WOFF 1.0 and WOFF 2.0 with byte-identical tables" {
+    provide { std.sys.Host } {
+        let path = "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf"
+        if !(std.sys.Fs.exists(path) ?? false) { return }
+
+        let empty: Vec<u8> = []
+        let ttf_bytes = std.sys.Fs.read(path)?
+
+        // WOFF 1.0 compressed roundtrip
+        let packed = pack_sfnt_to_woff1(ttf_bytes, true, empty, empty)
+        let woff1_bytes = packed.0
+        assert is_woff1(woff1_bytes)
+        assert packed.1 > 0
+        assert woff1_bytes.len() < ttf_bytes.len()
+        let decoded_w1 = decode(woff1_bytes)?
+        assert_sfnt_tables_equal(decoded_w1, ttf_bytes, false)?
+
+        // WOFF 2.0 roundtrip
+        let woff2_bytes = pack_sfnt_to_woff2_untransformed(ttf_bytes, false, empty, empty)
+        assert is_woff2(woff2_bytes)
+        let decoded_w2 = decode(woff2_bytes)?
+        assert_sfnt_sorted_and_valid(decoded_w2)?
+        assert_sfnt_tables_equal(decoded_w2, ttf_bytes, true)?
+    }
+}
+
+test "real third-party KaTeX_Main-Regular WOFF 1.0 and WOFF 2.0 match original TTF metrics and glyph outlines" {
+    provide { std.sys.Host } {
+        let w1_path = "/usr/share/code/resources/app/extensions/markdown-language-features/markdown-editor-out/KaTeX_Main-Regular-P5I74A2A.woff"
+        let w2_path = "/usr/share/code/resources/app/extensions/markdown-language-features/markdown-editor-out/KaTeX_Main-Regular-ARRPAO67.woff2"
+        let ttf_path = "/usr/share/code/resources/app/extensions/markdown-language-features/markdown-editor-out/KaTeX_Main-Regular-W74P5G27.ttf"
+        if !(std.sys.Fs.exists(ttf_path) ?? false) { return }
+        let ttf_bytes = std.sys.Fs.read(ttf_path)?
+
+        if std.sys.Fs.exists(w1_path) ?? false {
+            let w1_bytes = std.sys.Fs.read(w1_path)?
+            assert is_woff1(w1_bytes)
+            let decoded_w1 = decode(w1_bytes)?
+            let _ = parse_sfnt_directory(decoded_w1)?
+            assert_all_glyphs_equal(decoded_w1, ttf_bytes)?
+        }
+
+        if std.sys.Fs.exists(w2_path) ?? false {
+            let w2_bytes = std.sys.Fs.read(w2_path)?
+            assert is_woff2(w2_bytes)
+            let decoded_w2 = decode(w2_bytes)?
+            assert_sfnt_sorted_and_valid(decoded_w2)?
+            assert_all_glyphs_equal(decoded_w2, ttf_bytes)?
+        }
+    }
+}
