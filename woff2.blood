@@ -113,6 +113,7 @@ pub fn is_woff2(bytes: [u8]) -> bool {
 // ── WOFF 2.0 Primitive Decoders (§2.5.1 & §2.5.2) ───────────────────────────
 
 /// Decode a WOFF2 `UIntBase128` (§2.5.2), rejecting >5 bytes, leading zero (`0x80`), or `u32` overflow.
+@inline
 priv fn read_uint_base128(data: [u8], mut pos: u64, limit: u64) -> u32 fails { Error } {
     let accum: u32 = 0u32
     for i in 0..5 {
@@ -136,6 +137,7 @@ priv fn read_uint_base128(data: [u8], mut pos: u64, limit: u64) -> u32 fails { E
 }
 
 /// Decode a WOFF2 `255UInt16` (§2.5.1).
+@inline
 priv fn read_255uint16(data: [u8], mut pos: u64, limit: u64) -> u16 fails { Error } {
     if pos >= limit {
         fail .Truncated("woff2 255UInt16")
@@ -170,9 +172,13 @@ priv fn read_255uint16(data: [u8], mut pos: u64, limit: u64) -> u16 fails { Erro
     code.to_u16()
 }
 
+@cold
 priv fn decompress_woff2_brotli(compressed: [u8], max_out: u64) -> Vec<u8> fails { Error } {
     try {
-        brotli.decompress(compressed, max_out)?
+        let hint = std.num.min(max_out, std.num.max(compressed.len() * 8, 65_536u64))
+        let out: Vec<u8> = Vec.with_capacity(hint)
+        let _written = brotli.decompress_into(compressed, max_out, mut out)?
+        out
     } catch {
         brotli.Error.Truncated => fail .Truncated("woff2 brotli stream truncated")
         brotli.Error.OutputTooLarge => fail .UnsupportedFormat("woff2 brotli output exceeds declared size")
@@ -181,6 +187,7 @@ priv fn decompress_woff2_brotli(compressed: [u8], max_out: u64) -> Vec<u8> fails
     }
 }
 
+@inline
 priv fn find_woff2_entry(entries: [Woff2Entry], tag: u32) -> Option<u64> {
     for i in 0..entries.len() {
         if entries[i].tag == tag {
@@ -196,12 +203,14 @@ priv fn with_sign(flag: u64, mag: i64) -> i64 {
     if (flag & 1) != 0 { mag } else { -mag }
 }
 
+@inline
 priv fn bitmap_bit_set(data: [u8], base: u64, glyph_idx: u64) -> bool {
     let byte = data[base + (glyph_idx >> 3)]
     let mask = 0x80u8 >> (glyph_idx & 7).to_u8()
     (byte & mask) != 0u8
 }
 
+@inline
 priv fn decode_triplet(
     data: [u8],
     flag_idx: u64,
@@ -383,6 +392,7 @@ priv fn encode_simple_glyph_into(
 priv fn reconstruct_glyf_and_loca(
     data: [u8],
     expected_num_glyphs: Option<u16>,
+    glyf_orig_length: u64,
     loca_orig_length: u64,
     mut glyf_out: Vec<u8>,
     mut loca_out: Vec<u8>,
@@ -464,7 +474,12 @@ priv fn reconstruct_glyf_and_loca(
     let instr_cur = instr_span.0
     let instr_end = instr_span.1
 
-    glyf_out = Vec.with_capacity(std.num.min(data.len() * 2, WOFF2_INITIAL_CAP_CAP))
+    let glyf_cap = if glyf_orig_length > 0 && glyf_orig_length <= MAX_WOFF2_BYTES {
+        glyf_orig_length
+    } else {
+        std.num.min(data.len() * 2, WOFF2_INITIAL_CAP_CAP)
+    }
+    glyf_out = Vec.with_capacity(glyf_cap)
     loca_out = Vec.with_capacity(expected_loca_len)
 
     // Reusable per-glyph scratch buffers
@@ -1007,6 +1022,7 @@ pub fn decode_woff2(bytes: [u8]) -> Vec<u8> fails { Error } {
             let fmt = reconstruct_glyf_and_loca(
                 glyf_slice,
                 maxp_num_glyphs,
+                ge.orig_length,
                 le.orig_length,
                 mut rebuilt_glyf,
                 mut rebuilt_loca,
@@ -1142,7 +1158,7 @@ pub fn decode_woff2(bytes: [u8]) -> Vec<u8> fails { Error } {
         sfnt_cursor += padded
     }
 
-    let out: Vec<u8> = Vec.with_capacity(std.num.min(sfnt_cursor, WOFF2_INITIAL_CAP_CAP))
+    let out: Vec<u8> = Vec.with_capacity(sfnt_cursor)
     push_sfnt_header(mut out, flavor, num_tables)
 
     for t in out_tables {

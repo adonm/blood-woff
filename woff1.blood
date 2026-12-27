@@ -7,7 +7,6 @@ priv const WOFF1_HEADER_SIZE: u64 = 44
 priv const WOFF1_DIR_ENTRY_SIZE: u64 = 20
 priv const MAX_WOFF1_SIZE: u64 = 33_554_432 // 32 MiB
 priv const MAX_WOFF1_TABLES: u64 = 4095
-priv const WOFF1_INITIAL_CAP_CAP: u64 = 262_144
 priv const WOFF1_INFLATE_HINT_CAP: u64 = 65_536
 
 @derive(Copy, Eq)
@@ -152,7 +151,7 @@ pub fn decode_woff1(bytes: [u8]) -> Vec<u8> fails { Error } {
             comp_length: comp_len
             orig_length: orig_len
             orig_checksum
-            sfnt_offset: sfnt_cursor.to_u32()
+            sfnt_offset: 0u32
         })
         unpadded_end = sfnt_cursor + orig_len
         sfnt_cursor += padded_len
@@ -162,7 +161,20 @@ pub fn decode_woff1(bytes: [u8]) -> Vec<u8> fails { Error } {
         fail .UnsupportedFormat("woff1 totalSfntSize mismatch")
     }
 
-    let out: Vec<u8> = Vec.with_capacity(std.num.min(sfnt_cursor, WOFF1_INITIAL_CAP_CAP))
+    // SFNT requires table directory entries sorted strictly ascending by tag.
+    entries.sort_by { a, b =>
+        if a.tag < b.tag { .Less } else if a.tag > b.tag { .Greater } else { .Equal }
+    }
+    let sfnt_cursor2 = sfnt_header_len
+    for i in 0..entries.len() {
+        if i > 0 && entries[i].tag == entries[i - 1].tag {
+            fail .UnsupportedFormat("woff1 duplicate table tag")
+        }
+        entries[i].sfnt_offset = sfnt_cursor2.to_u32()
+        sfnt_cursor2 += (entries[i].orig_length + 3) & ~3
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(sfnt_cursor)
     push_sfnt_header(mut out, flavor, num_tables)
 
     for entry in entries {

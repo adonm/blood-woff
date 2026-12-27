@@ -2212,6 +2212,217 @@ test "WOFF 2.0 malformed, truncated, invalid UIntBase128, bad Brotli, and oversi
     assert_woff2_fails(bad_empty_bbox_w2)
 }
 
+
+// ── WOFF 1.0 / WOFF 2.0 Conformance & Adversarial Suite ─────────────────────
+
+test "conformance all 63 WOFF2 known table tags resolve and roundtrip sorted" {
+    let tables: Vec<Woff2TestTable> = Vec.with_capacity(63)
+    for i in 0..63 {
+        let tag = WOFF2_KNOWN_TAGS[i]
+        let payload: Vec<u8> = [
+            (tag >> 24u32).to_u8()
+            ((tag >> 16u32) & 0xFFu32).to_u8()
+            ((tag >> 8u32) & 0xFFu32).to_u8()
+            (tag & 0xFFu32).to_u8()
+        ]
+        let xv: u8 = if tag == TAG_GLYF || tag == TAG_LOCA { 3u8 } else { 0u8 }
+        tables.push(Woff2TestTable {
+            tag
+            xform_ver: xv
+            orig_len: 4u32
+            has_xform_len: false
+            force_explicit_tag: false
+            payload
+        })
+    }
+    let w2 = pack_woff2_tables(TAG_SFNT_TRUETYPE, tables)
+    let sfnt = decode_woff2(w2)?
+    assert_sfnt_sorted_and_valid(sfnt)?
+    let dir = parse_sfnt_directory(sfnt)?
+    assert dir.len() == 63
+    for i in 0..63 {
+        let tag = WOFF2_KNOWN_TAGS[i]
+        let .Some(t) = find_sfnt_table(dir, tag) else { assert false; return }
+        assert t.length == 4
+        let want: [u8] = [
+            (tag >> 24u32).to_u8()
+            ((tag >> 16u32) & 0xFFu32).to_u8()
+            ((tag >> 8u32) & 0xFFu32).to_u8()
+            (tag & 0xFFu32).to_u8()
+        ]
+        assert sfnt[t.offset..t.offset + 4] == want
+    }
+    // Four-byte alignment and zero padding between every table.
+    for i in 0..dir.len() {
+        assert (dir[i].offset & 3) == 0
+        let pad_start = dir[i].offset + dir[i].length
+        let pad_end = (pad_start + 3) & ~3
+        for k in pad_start..pad_end {
+            assert sfnt[k] == 0u8
+        }
+    }
+    assert (sfnt.len() & 3) == 0
+}
+
+test "conformance WOFF1 sorted directory and WOFF2 head checkSumAdjustment" {
+    let empty: Vec<u8> = []
+    let ttf = build_synthetic_ttf(1000u16, false)
+    let w1 = pack_sfnt_to_woff1(ttf.clone(), true, empty, empty).0
+    let sfnt1 = decode_woff1(w1)?
+    assert (sfnt1.len() & 3) == 0
+    let dir1 = parse_sfnt_directory(sfnt1)?
+    let prev1: u32 = 0u32
+    for i in 0..dir1.len() {
+        if i > 0 { assert dir1[i].tag > prev1 }
+        prev1 = dir1[i].tag
+        assert (dir1[i].offset & 3) == 0
+        let pad_start = dir1[i].offset + dir1[i].length
+        let pad_end = (pad_start + 3) & ~3
+        for k in pad_start..pad_end {
+            if k < sfnt1.len() { assert sfnt1[k] == 0u8 }
+        }
+    }
+
+    let w2 = build_transformed_woff2(0u16, 0x03u8, false)
+    let sfnt2 = decode_woff2(w2)?
+    assert_sfnt_sorted_and_valid(sfnt2)?
+    let dir2 = parse_sfnt_directory(sfnt2)?
+    let .Some(head_t) = find_sfnt_table(dir2, TAG_HEAD) else { assert false; return }
+    let adj = read_u32_be(sfnt2, head_t.offset + 8, "head adjustment")?
+    assert adj != 0u32
+    // Zeroing checkSumAdjustment and summing yields 0xB1B0AFBA.
+    let whole = sfnt_checksum(sfnt2)
+    assert whole == 0xB1B0AFBAu32
+    let head_with_zero: Vec<u8> = []
+    append_slice_to_vec(mut head_with_zero, sfnt2, head_t.offset, head_t.length)
+    head_with_zero.put_u32_be(8, 0u32)
+    assert sfnt_checksum(head_with_zero) == head_t.checksum
+}
+
+test "conformance adversarial malformed header overflow and glyf mismatch never traps" {
+    let empty: Vec<u8> = []
+    let valid_w2 = build_transformed_woff2(0u16, 0x03u8, false)
+    let valid_w1 = pack_sfnt_to_woff1(build_synthetic_ttf(1000u16, false), true, empty, empty).0
+
+    // Extreme header fields that would overflow naive 32-bit offset arithmetic.
+    let extremes: [u32; 5] = [0u32, 0xFFFFFFFFu32, 0x80000000u32, 0x7FFFFFFFu32, 33_554_433u32]
+    for v in extremes {
+        for off in [8u64, 16u64, 20u64] {
+            let b2 = valid_w2.clone()
+            put_u32_be_vec(mut b2, off, v)
+            assert_woff2_fails(b2)
+        }
+        for off in [8u64, 16u64] {
+            let b1 = valid_w1.clone()
+            put_u32_be_vec(mut b1, off, v)
+            assert_woff1_fails(b1)
+        }
+    }
+    // Metadata / private ranges out of bounds or overlapping.
+    for v in [0xFFFFFFFFu32, 0x80000000u32] {
+        for (moff, mlen) in [(28u64, 32u64), (40u64, 44u64)] {
+            let b2 = valid_w2.clone()
+            put_u32_be_vec(mut b2, moff, v)
+            put_u32_be_vec(mut b2, mlen, 1u32)
+            assert_woff2_fails(b2)
+        }
+        let b1m = valid_w1.clone()
+        put_u32_be_vec(mut b1m, 24u64, v)
+        put_u32_be_vec(mut b1m, 28u64, 1u32)
+        assert_woff1_fails(b1m)
+        let b1p = valid_w1.clone()
+        put_u32_be_vec(mut b1p, 36u64, v)
+        put_u32_be_vec(mut b1p, 40u64, 1u32)
+        assert_woff1_fails(b1p)
+    }
+    let b1m_tail = valid_w1.clone()
+    put_u32_be_vec(mut b1m_tail, 24u64, valid_w1.len().to_u32())
+    put_u32_be_vec(mut b1m_tail, 28u64, 1u32)
+    assert_woff1_fails(b1m_tail)
+    let b1p_tail = valid_w1.clone()
+    put_u32_be_vec(mut b1p_tail, 36u64, valid_w1.len().to_u32())
+    put_u32_be_vec(mut b1p_tail, 40u64, 1u32)
+    assert_woff1_fails(b1p_tail)
+
+    // Directory entries with overflowing offset, compressed length, or original length.
+    let dir_cases: [u32; 4] = [0xFFFFFFFFu32, 0x80000000u32, 33_554_433u32, 0xFFFFFFFDu32]
+    for v in dir_cases {
+        let b2 = valid_w2.clone()
+        put_u32_be_vec(mut b2, 48u64, v)
+        assert_woff2_fails(b2)
+        let b1 = valid_w1.clone()
+        put_u32_be_vec(mut b1, 44u64 + 4u64, v)
+        assert_woff1_fails(b1)
+        let b1c = valid_w1.clone()
+        put_u32_be_vec(mut b1c, 44u64 + 8u64, v)
+        assert_woff1_fails(b1c)
+        let b1o = valid_w1.clone()
+        put_u32_be_vec(mut b1o, 44u64 + 12u64, v)
+        assert_woff1_fails(b1o)
+    }
+
+    // numTables just above the 4095 limit, and zero.
+    for nt in [0u16, 4096u16, 65535u16] {
+        let b2 = valid_w2.clone()
+        put_u16_be_vec(mut b2, 12, nt)
+        assert_woff2_fails(b2)
+        let b1 = valid_w1.clone()
+        put_u16_be_vec(mut b1, 12, nt)
+        assert_woff1_fails(b1)
+    }
+
+    // Duplicate WOFF1 tags must fail cleanly.
+    let dup_w1 = valid_w1.clone()
+    let rec0 = 44u64
+    let rec1 = 44u64 + 20u64
+    put_u32_be_vec(mut dup_w1, rec1, (dup_w1[rec0].to_u32() << 24u32)
+        | (dup_w1[rec0 + 1].to_u32() << 16u32)
+        | (dup_w1[rec0 + 2].to_u32() << 8u32)
+        | dup_w1[rec0 + 3].to_u32())
+    assert_woff1_fails(dup_w1)
+
+    // Transformed glyf numGlyphs disagreeing with maxp must fail cleanly.
+    let bad_x = std.bytes.Bytes.new()
+    bad_x.push_u16_be(0u16)
+    bad_x.push_u16_be(0u16)
+    bad_x.push_u16_be(2u16)
+    bad_x.push_u16_be(0u16)
+    bad_x.push_u32_be(4u32) // nContour stream size
+    bad_x.push_u32_be(0u32)
+    bad_x.push_u32_be(0u32)
+    bad_x.push_u32_be(0u32)
+    bad_x.push_u32_be(0u32)
+    bad_x.push_u32_be(4u32) // bbox stream (bitmap only)
+    bad_x.push_u32_be(0u32)
+    bad_x.push_u16_be(0u16)
+    bad_x.push_u16_be(0u16)
+    bad_x.push_byte(0u8)
+    bad_x.push_byte(0u8)
+    bad_x.push_byte(0u8)
+    bad_x.push_byte(0u8)
+    let maxp1 = build_maxp_table(1u16)
+    let gl_bad = pack_woff2_tables(TAG_SFNT_TRUETYPE, [
+        Woff2TestTable { tag: TAG_GLYF, xform_ver: 0u8, orig_len: 100u32, has_xform_len: true, force_explicit_tag: false, payload: std.bytes.Bytes.into_vec(move bad_x) }
+        Woff2TestTable { tag: TAG_LOCA, xform_ver: 0u8, orig_len: 6u32, has_xform_len: true, force_explicit_tag: false, payload: [] }
+        Woff2TestTable { tag: TAG_MAXP, xform_ver: 0u8, orig_len: 6u32, has_xform_len: false, force_explicit_tag: false, payload: move maxp1 }
+    ])
+    assert_woff2_fails(gl_bad)
+
+    // Every prefix length of both container formats either decodes or fails without trapping.
+    for cut in 0..std.num.min(valid_w2.len(), 220u64) {
+        let b = valid_w2.view_of()[0..cut]
+        let _ = try { decode(b)? } catch {
+            Error.Truncated(_) | Error.UnsupportedFormat(_) => []
+        }
+    }
+    for cut in 0..std.num.min(valid_w1.len(), 220u64) {
+        let b = valid_w1.view_of()[0..cut]
+        let _ = try { decode(b)? } catch {
+            Error.Truncated(_) | Error.UnsupportedFormat(_) => []
+        }
+    }
+}
+
 // ── Optional Real System / Third-Party Font Tests (Skip Cleanly in CI) ───────
 
 test "real AdwaitaSans-Regular.ttf roundtrips through WOFF 1.0 and WOFF 2.0 with byte-identical tables" {
@@ -2264,4 +2475,71 @@ test "real third-party KaTeX_Main-Regular WOFF 1.0 and WOFF 2.0 match original T
             assert_all_glyphs_equal(decoded_w2, ttf_bytes)?
         }
     }
+}
+
+test "decode timing microbenchmark synthetic and real payloads" {
+    let empty: Vec<u8> = []
+    let ttf = build_synthetic_ttf(1000u16, false)
+    let w2 = build_transformed_woff2(0u16, 0x03u8, true)
+    let w1 = pack_sfnt_to_woff1(ttf, true, empty, empty).0
+    let iters: u64 = 200u64
+    let acc: u64 = 0u64
+    // warmup
+    for _ in 0..10 {
+        acc = acc + (decode_woff2(w2)?).len() + (decode_woff1(w1)?).len()
+    }
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        acc = acc + (decode_woff2(w2)?).len()
+    }
+    let t1 = std.perf.now_ns()
+    for _ in 0..iters {
+        acc = acc + (decode_woff1(w1)?).len()
+    }
+    let t2 = std.perf.now_ns()
+    assert acc > 0u64
+    let ns_per_w2 = (t1 - t0) / iters
+    let ns_per_w1 = (t2 - t1) / iters
+    dbg(("woff2_ns", ns_per_w2))
+    dbg(("woff1_ns", ns_per_w1))
+    assert ns_per_w2 < 100_000_000u64
+    assert ns_per_w1 < 100_000_000u64
+
+    provide { std.sys.Host } {
+        let w2_path = "/usr/share/code/resources/app/extensions/markdown-language-features/markdown-editor-out/KaTeX_Main-Regular-ARRPAO67.woff2"
+        let w1_path = "/usr/share/code/resources/app/extensions/markdown-language-features/markdown-editor-out/KaTeX_Main-Regular-P5I74A2A.woff"
+        if (std.sys.Fs.exists(w2_path) ?? false) && (std.sys.Fs.exists(w1_path) ?? false) {
+            let real_w2 = std.sys.Fs.read(w2_path)?
+            let real_w1 = std.sys.Fs.read(w1_path)?
+            for _ in 0..5 {
+                acc = acc + (decode_woff2(real_w2)?).len() + (decode_woff1(real_w1)?).len()
+            }
+            let r0 = std.perf.now_ns()
+            for _ in 0..100 {
+                acc = acc + (decode_woff2(real_w2)?).len()
+            }
+            let r1 = std.perf.now_ns()
+            for _ in 0..100 {
+                acc = acc + (decode_woff1(real_w1)?).len()
+            }
+            let r2 = std.perf.now_ns()
+            let _ = dbg(("real_woff2_ns", (r1 - r0) / 100))
+            let _ = dbg(("real_woff1_ns", (r2 - r1) / 100))
+        }
+        let adw_path = "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf"
+        if (std.sys.Fs.exists(adw_path) ?? false) {
+            let adw_ttf = std.sys.Fs.read(adw_path)?
+            let adw_w2 = pack_sfnt_to_woff2_untransformed(adw_ttf, false, empty, empty)
+            for _ in 0..3 {
+                acc = acc + (decode_woff2(adw_w2)?).len()
+            }
+            let a0 = std.perf.now_ns()
+            for _ in 0..50 {
+                acc = acc + (decode_woff2(adw_w2)?).len()
+            }
+            let a1 = std.perf.now_ns()
+            let _ = dbg(("adwaita_woff2_ns", (a1 - a0) / 50))
+        }
+    }
+    assert acc > 0u64
 }

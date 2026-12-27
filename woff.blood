@@ -125,11 +125,10 @@ priv fn sfnt_head_checksum_adjustment(whole_font_sum: u32) -> u32 {
     0xB1B0AFBAu32 - whole_font_sum
 }
 
+@inline
 priv fn append_slice_to_vec(mut out: Vec<u8>, src: [u8], src_off: u64, len: u64) {
     if len == 0 { return }
-    let dst = out.len()
-    out.resize_u8(dst + len, 0u8)
-    out.copy_from_slice(dst, src, src_off, len)
+    out.push_bytes(src[src_off..src_off + len])
 }
 
 priv fn pad_vec4(mut out: Vec<u8>) {
