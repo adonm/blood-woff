@@ -137,3 +137,20 @@ priv fn pad_vec4(mut out: Vec<u8>) {
         out.push(0u8)
     }
 }
+
+priv fn push_sfnt_header(mut out: Vec<u8>, flavor: u32, num_tables: u64) {
+    let max_pow2: u64 = 1
+    let entry_selector: u16 = 0u16
+    while max_pow2 * 2 <= num_tables {
+        max_pow2 *= 2
+        entry_selector += 1u16
+    }
+    let search_range = (max_pow2 * 16).to_u16()
+    let range_shift = (num_tables * 16 - max_pow2 * 16).to_u16()
+
+    out.push_u32_be(flavor)
+    out.push_u16_be(num_tables.to_u16())
+    out.push_u16_be(search_range)
+    out.push_u16_be(entry_selector)
+    out.push_u16_be(range_shift)
+}

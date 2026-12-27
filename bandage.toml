@@ -1,0 +1,12 @@
+# Bandage configuration for blood-woff (`woff` library package).
+public_packages = ["woff"]
+
+[rules]
+unused-variant = "error"
+unbuilt-variant = "error"
+unused-field = "error"
+duplicate-function = "error"
+stale-suppression = "error"
+missing-suppression-reason = "error"
+new-access = "warn"
+untested-change = "warn"

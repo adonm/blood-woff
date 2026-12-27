@@ -15,6 +15,7 @@ permissions:
 
 env:
   BLOOD_VERSION: "0.0.24"
+  BANDAGE_VERSION: "0.2.0"
 
 jobs:
   verify:
@@ -69,10 +70,46 @@ jobs:
             echo "$HOME/.local/blood" >> "$GITHUB_PATH"
           fi
 
+      - name: Install Bandage v${{ env.BANDAGE_VERSION }}
+        env:
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          archive="bandage-${TARGET_OS}.tar.gz"
+          url="https://github.com/anveld-dev/bandage/releases/download/v${BANDAGE_VERSION}/${archive}"
+          case "${TARGET_OS}" in
+            linux-x86_64) expected_sha="43d508a6e057efebcef180f60c52d5eec6c434164974324547af03bab940138d" ;;
+            macos-arm64) expected_sha="f8d305d061422132dba7475ded6468d0427add6b0fd33c7c7bc7fc51ae89e9bb" ;;
+            *) echo "Unsupported target: ${TARGET_OS}" >&2; exit 1 ;;
+          esac
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${url}" -o "${tmp}/${archive}"
+          (
+            cd "$tmp"
+            printf '%s  %s\n' "${expected_sha}" "${archive}" > archive.sha256
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c archive.sha256
+            else
+              shasum -a 256 -c archive.sha256
+            fi
+          )
+          mkdir -p "$HOME/.local/bandage"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/bandage"
+          bin_path="$(find "$HOME/.local/bandage" -name bandage -type f | head -n 1)"
+          if [ -z "${bin_path}" ]; then
+            echo "bandage binary not found in archive" >&2
+            exit 1
+          fi
+          chmod +x "${bin_path}"
+          echo "$(dirname "${bin_path}")" >> "$GITHUB_PATH"
+
       - name: Fetch, check, lint, and test
         run: |
           blood --version
+          bandage --version
           blood pkg fetch
           blood check --all-errors
           blood lint woff
           blood test
+          bandage --fail-on warn

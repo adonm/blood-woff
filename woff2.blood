@@ -1142,22 +1142,8 @@ pub fn decode_woff2(bytes: [u8]) -> Vec<u8> fails { Error } {
         sfnt_cursor += padded
     }
 
-    // Compute OpenType SFNT header search parameters
-    let max_pow2: u64 = 1
-    let entry_selector: u16 = 0u16
-    while max_pow2 * 2 <= num_tables {
-        max_pow2 *= 2
-        entry_selector += 1u16
-    }
-    let search_range = (max_pow2 * 16).to_u16()
-    let range_shift = (num_tables * 16 - max_pow2 * 16).to_u16()
-
     let out: Vec<u8> = Vec.with_capacity(std.num.min(sfnt_cursor, WOFF2_INITIAL_CAP_CAP))
-    out.push_u32_be(flavor)
-    out.push_u16_be(num_tables.to_u16())
-    out.push_u16_be(search_range)
-    out.push_u16_be(entry_selector)
-    out.push_u16_be(range_shift)
+    push_sfnt_header(mut out, flavor, num_tables)
 
     for t in out_tables {
         out.push_u32_be(t.tag)
