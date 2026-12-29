@@ -13,7 +13,7 @@ Designed to compose cleanly with standalone OpenType parsers and shapers such as
 
 ## Installation
 
-Add `woff` to your Blood package (targets Blood `v0.0.25`):
+Add `woff` to your Blood package (targets Blood `v0.0.26`):
 
 ```sh
 blood pkg add --name woff github:adonm/blood-woff@v0.1.0
