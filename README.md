@@ -1,5 +1,7 @@
 # blood-woff (`woff`)
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-woff.svg)](https://bloodpkg.org/pkg/adonm/blood-woff/)
+
 Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero FFI) **WOFF 1.0** and **WOFF 2.0** web font container decoder producing valid 4-byte-aligned SFNT/OpenType bytes in memory.
 
 Designed to compose cleanly with standalone OpenType parsers and shapers such as [`fibrin`](https://tangled.org/rockorager.dev/fibrin) (`font` / `shape`), with zero namespace collisions and only Blood's first-party `brotli` (`caps: []`) dependency.
