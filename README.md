@@ -1,3 +1,5 @@
+> **Archived:** Consolidated into [`adonm/blood-font`](https://github.com/adonm/blood-font) (`pkg/woff`). Existing commits remain available for pinned references.
+
 # blood-woff (`woff`)
 
 [![BloodPkg](https://bloodpkg.org/badge/adonm/blood-woff.svg)](https://bloodpkg.org/pkg/adonm/blood-woff/)
